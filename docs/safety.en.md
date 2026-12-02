@@ -1,0 +1,15 @@
+# Write protection and limits
+
+[繁體中文](safety.md)
+
+> Every function that writes to the ECU (live tuning, restore, stock tune restore, tuning password change, QB flash) is untested on a real vehicle; use it at your own risk.
+
+- Every outgoing frame passes a write gate (`rx-session/src/commonMain/kotlin/rx/session/WriteGate.kt`). Normally only reads and dashboard controls pass; tuning-pack tables and function-page commands pass only after you start live tuning. A tuning password change passes only as the one frame you confirmed, once; the QB flash passes only the frames of the plan you confirmed, in order, each once. Any other firmware or whole-image write is always blocked.
+- Starting live tuning first reads the whole calibration back from the ECU; writes are enabled only after the backup has been saved and read back. If the backup cannot be saved, tuning does not start.
+- The tuning pack's platform, version (V/C) and vehicle code (Table ID) must all match the ECU. Disconnecting, reconnecting or switching ECUs revokes write access immediately; start tuning again to continue.
+- Tables the ECU refuses are no longer sent. Restore first switches off the ECU's self-learning (auto tune, Pro auto tune, wideband closed loop) and confirms it is off, re-reads every table backed up at the start, rewrites the ones that differ or are uncertain and reads them back, then returns self-learning to its backed-up setting. As soon as one step fails (self-learning cannot be switched off, or a table cannot be read, is refused, cannot be written or reads back differently) it stops, writes nothing more and shows how many tables it could not restore and the first few of them; part of the backup may already have been written by then and self-learning may be left off. Restoring the stock tune works the same way.
+- Changing tables changes how the engine runs. Tune somewhere safe with the vehicle stopped; you are responsible for your settings.
+- The QB flash erases the ECU and then writes the official firmware and stock tune; the tuning password goes back to the factory 888888. If it is interrupted or fails, the ECU may need to be flashed again before it will boot. The plan is bound to the connection it was prepared on: it does not start if the connection dropped or another ECU answered since, and it stops if the connection is replaced during the flash (after the firmware stage, when the ECU restarts by itself, its identity is not confirmed again). ReX does not disconnect by itself during a flash, but the system closing the app, an empty battery or leaving Wi-Fi range still interrupts it; the plan and its progress live only in memory, so after the app was closed it cannot be resumed and must be prepared and flashed again from the start.
+- A tuning password change is sent only on the connection that was open when you opened the confirmation. If the ECU does not answer after it was sent, ReX says the result is unknown, keeps the old password stored and does not resend.
+- Connecting configures the ECU's broadcast channels; XTune restores its own on next connect.
+- Use at your own risk. Keep your eyes on the road while riding.
