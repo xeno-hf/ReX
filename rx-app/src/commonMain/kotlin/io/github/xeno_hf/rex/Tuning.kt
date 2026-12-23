@@ -65,6 +65,8 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
         val generation: Long,
     ) {
         val tune: Tune get() = opened.tune
+        /** 真的從 ECU 讀回來的表；不在裡面的（讀不到、尺寸不合而沒去讀），[tune] 裡是範本的值。 */
+        val readTables: Set<Int> = snapshot.ok.mapTo(HashSet()) { it.def.absId }
     }
 
     sealed interface State {

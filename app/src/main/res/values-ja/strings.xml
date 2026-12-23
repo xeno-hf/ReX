@@ -118,6 +118,8 @@
     <string name="rec_list">記録（%d）</string>
     <string name="rec_unfinished">%.1f MB・正常に終了していません（データは保持）</string>
     <string name="rec_in_progress">記録中</string>
+    <string name="rec_afr">セルごとの空燃比</string>
+    <string name="rec_afr_open">記録ファイルの AFR…</string>
     <string name="rec_failed">記録を開始できませんでした：%1$s</string>
     <string name="rec_broke">記録を書き込めないため停止しました：%1$s。それまでの記録は残ります。</string>
     <string name="rec_share_all">すべて共有</string>

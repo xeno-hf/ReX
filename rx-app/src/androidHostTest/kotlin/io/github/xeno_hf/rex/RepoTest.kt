@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import rx.session.Session
 import rx.session.SessionState
@@ -255,6 +256,34 @@ class RepoTest {
         repo.startRecording()
         repo.recording.within(15_000, "a recording with the new channels") { it != null && before.get().isNotEmpty() && it.dir.name !in before.get() }
         assertTrue(s.table.entries.any { it.absid == extra })
+    }
+
+    /** 剛掛上的錄製因為加通道停掉、串流也恢復了，原本那次開錄才收尾：還是要接著錄。 */
+    @Test fun aSplitRecordingContinuesEvenIfTheFirstStartFinishesLate() = runBlocking {
+        repo.setAutoRecord(false)
+        repo.upsertPreset(rx.session.Presets.Preset("few", "few", "", listOf(26))); repo.presetId = "few"
+        val s = connect(FakeEcu())
+        val extra = repo.registry.value!!.values.keys.first { id -> id > 0 && s.requestedTable.entries.none { it.absid == id } }
+        val held = java.util.concurrent.atomic.AtomicBoolean(false); val split = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 寫下「Recording ->」的那一刻錄製已經掛上、開錄還沒收尾：在這裡停住那個協程
+        val watcher = CoroutineScope(Dispatchers.Unconfined).launch {
+            repo.events.collect { l ->
+                if (l.lastOrNull()?.contains("Recording ->") == true && held.compareAndSet(false, true)) {
+                    repo.calWatch(listOf(extra))
+                    val end = System.nanoTime() + 10_000_000_000
+                    while (!(s.table.entries.any { it.absid == extra } && s.state.value == SessionState.Streaming && s.loggedIn.value) && System.nanoTime() < end) Thread.sleep(10)
+                    Thread.sleep(300)
+                    split.set(repo.recording.value == null)
+                }
+            }
+        }
+        try {
+            repo.startRecording()
+            repeat(1500) { if (split.get()) return@repeat; delay(10) }
+            assertTrue(split.get(), "沒有走到要測的情形")
+            repo.recording.within(10_000, "the recording to continue") { it != null }
+        } finally { watcher.cancel() }
+        Unit
     }
 
     /** 開錄失敗的共同檢查：有原因、沒留東西、連線照舊，沒有例外跑出 App 的協程（手機上那會讓 App 結束）。 */

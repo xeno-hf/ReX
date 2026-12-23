@@ -509,7 +509,8 @@ class Repo(val platform: Platform) {
             val reg = registry.value ?: return
             val late = synchronized(recLock) { currentLayout = DecodedLayout(reg, table); recording.value }
             // [calWatch] 停錄之後、換表之前剛好掛上的錄製：用的是舊欄位，會少了新加的通道。停掉，串流恢復後用新欄位接著錄
-            if (late != null) { resumeRecording = true; stopRecording(session, only = late) }
+            // 剛好在這之前被使用者停掉的不接續
+            if (late != null) { val s = session; if (stopRecording(s, only = late)) continueLater(s) }
             history.clear(); live.value = null
             synchronized(uplinkLock) { if (uplink.value != null) replaceUplinkLocked(session, table = table) }
         }
@@ -519,6 +520,9 @@ class Repo(val platform: Platform) {
     /** 這次連線為功能專頁加進頻道表的變數（只加不減；按中斷連線再連就回到使用者的頻道組）。 */
     /** 為了換頻道表停掉的錄製：串流恢復後接著錄（新的一份），不管現在有沒有開自動錄製。跟 [autoStartMissed] 分開。 */
     @kotlin.concurrent.Volatile private var resumeRecording = false
+
+    /** 為了換頻道表停掉了 [s] 上的錄製。收檔要一會兒，這期間已經斷線或換了連線就不接續。 */
+    private fun continueLater(s: Session?) = synchronized(recLock) { if (s != null && session === s) resumeRecording = true }
 
     /**
      * 功能專頁要看 [vars]（absid）。目前頻道表沒有的、名錄裡有的就加進去，串流中換表（ECU 重寫頻道表約 1 秒）。
@@ -533,7 +537,7 @@ class Repo(val platform: Platform) {
         val add = vars.filter { it !in have && reg.values[it] != null }.distinct()
         if (add.isEmpty()) return
         if (s.requestedTable.entries.size >= rx.protocol.ChannelTable.MAX_ENTRIES) { log("Feature page: no room in the channel table for ${add.joinToString()}"); return }
-        if (recording.value != null) { resumeRecording = true; stopRecording() }
+        if (stopRecording(s)) continueLater(s)
         val took = s.requestMoreChannels(add.map { rx.protocol.ChannelTable.Entry(it, reg.values[it]!!.cellSize) }).map { it.absid }
         if (took.size < add.size) log("Feature page: no room in the channel table for ${(add - took.toSet()).joinToString()}")
         if (took.isNotEmpty()) log("Feature page: adding ${took.size} channels (${took.joinToString()})")
@@ -703,7 +707,7 @@ class Repo(val platform: Platform) {
             pair.second?.let { pair.first?.removeListener(it) }
             uplink.value = null
             // 跟掛錄製器同一把鎖（[startRecordingNow]）：清掉之後不會再有錄製器掛到這條連線上
-            synchronized(recLock) { session = null }
+            synchronized(recLock) { session = null; resumeRecording = false }
             pair
         }
         // 上面第一次停錄之後、清掉連線之前才掛上的錄製器：這裡收掉（不然畫面一直顯示錄製中，也擋住下一條連線的自動錄製）
@@ -1160,7 +1164,9 @@ class Repo(val platform: Platform) {
         val mine = synchronized(recLock) {
             when {
                 qbBurning.value -> { blockedByQb(why); false }
-                recording.value != null || startingRecording === s -> false
+                recording.value != null -> false
+                // 剛才那一次開錄還沒收尾：要接續的先記著，它收尾時補開
+                startingRecording === s -> { if (why == RecordWhy.RESUME && session === s) resumeRecording = true; false }
                 else -> { startingRecording = s; true }
             }
         }
@@ -1184,7 +1190,14 @@ class Repo(val platform: Platform) {
                 val reason = e.message ?: e::class.simpleName ?: "error"
                 log("Recording did not start: $reason")
                 recordingError.value = RecordingError(reason)
-            } finally { synchronized(recLock) { if (startingRecording === s) startingRecording = null } }
+            } finally {
+                synchronized(recLock) {
+                    if (startingRecording === s) startingRecording = null
+                    // 已經在錄了：沒有要接續的
+                    if (recording.value != null) resumeRecording = false
+                }
+                if (resumeRecording) autoStartRecording(s)
+            }
         }
     }
 

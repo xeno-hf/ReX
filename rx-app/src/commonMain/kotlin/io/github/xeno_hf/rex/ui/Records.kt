@@ -4,6 +4,7 @@ import io.github.xeno_hf.rex.res.R
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,12 +51,17 @@ fun RecordsScreen() {
     var confirmDelete by remember { mutableStateOf<SessionDir?>(null) }
     var confirmShare by remember { mutableStateOf<SessionDir?>(null) }
     var confirmPack by remember { mutableStateOf<SessionDir?>(null) }
+    /** 正在看的紀錄（每格空燃比）；null＝顯示清單。 */
+    var afr by remember { mutableStateOf<AfrSource?>(null) }
     val scope = rememberCoroutineScope()
+    val pickLog = rememberFilePicker { name, bytes -> scope.launch { afr = withContext(Dispatchers.Default) { AfrSource.picked(repo, name, bytes) } } }
 
     LaunchedEffect(refresh, rec, open) { list = withContext(Dispatchers.Default) { SessionDir.list(repo.sessionsRoot) } }
     // 開始錄製時新的一筆插在最上面；清單若停在原位，它會被擠到畫面外
     val listState = rememberLazyListState()
     LaunchedEffect(list.firstOrNull()?.dir?.name) { if (rec != null) listState.scrollToItem(0) }
+
+    afr?.let { AfrScreen(it) { afr = null }; return }
 
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         rec?.let { r ->
@@ -71,7 +78,10 @@ fun RecordsScreen() {
         }
         val failed by repo.recordingError.collectAsState()
         failed?.let { Text(stringResource(if (it.started) R.string.rec_broke else R.string.rec_failed, it.reason), color = RxColors.danger, fontSize = 13.sp); Spacer(Modifier.height(10.dp)) }
-        Text(stringResource(R.string.rec_list, list.size), fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.rec_list, list.size), fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { pickLog() }) { Text(stringResource(R.string.rec_afr_open)) }
+        }
         Spacer(Modifier.height(6.dp))
         LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(list, key = { it.dir.name }) { s ->
@@ -91,7 +101,8 @@ fun RecordsScreen() {
                             stringResource(R.string.rec_marks, marks.joinToString(" · ") { "#${it.n} ${it.clock}" }),
                             color = RxColors.muted, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(enabled = s.dir.name !in open, onClick = { afr = AfrSource(s) }) { Text(stringResource(R.string.rec_afr)) }
                             TextButton(enabled = s.dir.name !in open, onClick = { confirmShare = s }) { Text(stringResource(R.string.rec_share_all)) }
                             TextButton(enabled = s.dir.name !in open, onClick = { confirmPack = s }) { Text(stringResource(R.string.rec_pack_xbl)) }
                             TextButton(enabled = s.dir.name !in open, onClick = {

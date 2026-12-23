@@ -39,7 +39,7 @@ internal fun rxCalColors() = CalColors(
     danger = RxColors.danger, ok = RxColors.accent, digits = Digits,
 )
 
-private fun calLangTag() = when (Strings.lang) { Strings.Lang.ZH_HANT -> "zh-TW"; Strings.Lang.ZH_HANS -> "zh-CN"; Strings.Lang.JA -> "ja-JP"; else -> "en-US" }
+internal fun calLangTag() = when (Strings.lang) { Strings.Lang.ZH_HANT -> "zh-TW"; Strings.Lang.ZH_HANS -> "zh-CN"; Strings.Lang.JA -> "ja-JP"; else -> "en-US" }
 
 private class RxCalHost(
     private val repo: Repo,

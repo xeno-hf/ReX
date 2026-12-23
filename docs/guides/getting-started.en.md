@@ -49,11 +49,25 @@ The tabs at the bottom:
   - **Share loga**: an XTune-compatible log
   - **Pack .xbl**: the ride, vehicle model and live-tuning write log in one file that XenoBrex can read
   - **Share all**, **Delete**
+  - **AFR by cell**: see below
 - To replay your own recording: disconnect first, then choose it from Connect → Demo mode.
 
 <img src="images/rex-records.png" width="320" alt="Records">
 
 > A loga contains your phone's GPS columns. Before sharing it with others or uploading it publicly, remember it may contain your route.
+
+### AFR by cell
+
+"AFR by cell" in the "Records" tab averages the measured AFR of the whole ride into each cell of the fuel map. You don't have to hold the throttle still. It also works with XTune logs: tap "AFR from a log file…" at the top right and choose a `.loga`, or the `.zip` XTune shares.
+
+- **A wideband O2 sensor is needed**: it uses `AFR_WBO2` from the recording. If the sensor is missing or not warmed up, or the channel was not recorded, it says there is no usable measured AFR. Target AFR and the narrowband sensor are not used in its place.
+- **Cells**: "RPM × TPS" or "RPM × intake pressure". While tuning, or while connected with map definitions available, the axes come from the ECU's own fuel tables. Otherwise built-in axes are used; the screen says so, and the cells may not match your table.
+- **Pressure unit**: if XTune logged intake pressure in psi, it is converted to kPa and the screen says so. The file does not state the unit, so it is judged from the range of values.
+- **Limits**: for example lower 12 and upper 13. Cells above the upper limit are marked ▲, cells below the lower limit ▼, and they are listed below the grid.
+- **Tap a cell** for its average, target, difference, time and number of samples. Cells with too little time only show "·" and no average; "Shortest time in a cell" can be 0.3, 1 or 3 s.
+- **Data left out**: engine not running, fuel cut, coasting with the throttle closed, the throttle changing quickly, and no valid wideband reading. The time left out for each is shown. If the throttle or fuel cut was not recorded, that data cannot be left out, and the screen says so.
+
+An O2 sensor reacts a little later than the engine, so cells you pass through quickly are less accurate. The longer the time in a cell, the more you can rely on it. This only shows measured data; it does not change the tune and writes nothing to the ECU.
 
 ## 5. Tuning and maps
 

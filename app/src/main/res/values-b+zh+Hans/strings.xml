@@ -118,6 +118,8 @@
     <string name="rec_list">录制记录（%d）</string>
     <string name="rec_unfinished">%.1f MB・没有正常结束，数据仍保留</string>
     <string name="rec_in_progress">录制中</string>
+    <string name="rec_afr">每格空燃比</string>
+    <string name="rec_afr_open">看记录文件的 AFR…</string>
     <string name="rec_failed">录制失败，没有开始：%1$s</string>
     <string name="rec_broke">录制写不进去，已经停止：%1$s。之前录到的会留着。</string>
     <string name="rec_share_all">分享全部</string>
