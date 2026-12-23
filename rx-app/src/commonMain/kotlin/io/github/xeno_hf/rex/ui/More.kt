@@ -110,7 +110,9 @@ private fun DiagPane() {
             Mono("Rounds  ok ${st.rounds} / partial ${st.incompleteRounds} | ${rx.protocol.Fmt.fixed(st.roundHz, 2)} Hz")
             Mono("Table  ${s.table.entries.size} ch ${s.table.payloadLength} B ${s.table.fragmentsPerRound} frag/round")
             Mono("Rearm ${st.rearms} | Reconnect ${st.reconnects} | No ACK ${st.ackMisses}")
-            Mono("Login  ${st.lastLogin ?: "-"}")
+            // 上一次登入成功不代表現在還登入著（改密碼沒等到回覆、斷線之後）
+            val loggedIn by s.loggedIn.collectAsState()
+            Mono("Login  ${remember(tick, state, loggedIn) { s.loginStatus }}")
             Mono("Write gate refused  ${s.gate.refusals}", if (s.gate.refusals > 0) RxColors.danger else RxColors.text)
         }
         if (s != null) OdReadPanel(s)

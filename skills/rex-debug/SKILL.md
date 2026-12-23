@@ -74,6 +74,7 @@ Live tuning needs a tune pack (the table definitions); ReX ships no definitions 
 | You see | Meaning |
 |---|---|
 | "Cannot import the XTune package: …" | Read the reason after the colon. A common cause is choosing something other than the full Android installer: use the whole `.xapk` / `.apks`, not a single split APK. iOS imports the same Android package |
+| "… is not the 64-bit ARM build …" | ReX 1.1.0 and older only read 64-bit packages, and XTune 3.8.4 as downloaded from some sites is 32-bit. Update to ReX 1.1.1 or newer, which reads both |
 | "The imported XTune package has no tune template for …" | The package has no template for this model and version; try a newer XTune package |
 
 **Sync with XenoBrex** (Android only):

@@ -50,8 +50,11 @@ class QuickBurnFlow(private val repo: Repo) {
         data object Preparing : State
         class Ready(val offer: Offer) : State
         class Burning(val done: Int, val total: Int) : State
-        /** 完成。[differs]：ECU 開機後跟原廠檔不同的表（照目前 MAP 套用的騎乘按鈕值等）；空的＝完全一樣。 */
-        class Done(val differs: List<String>) : State
+        /**
+         * 完成。[differs]：ECU 開機後跟原廠檔不同的表（照目前 MAP 套用的騎乘按鈕值等）；[unreadable]：核對時讀不到、不知道一不一樣的表；
+         * [notCompared]：逐表核對沒做成的原因。三個都空＝完全一樣。
+         */
+        class Done(val differs: List<String>, val unreadable: List<String> = emptyList(), val notCompared: String? = null) : State
         /** [burned]＝燒錄途中失敗（ECU 可能要再燒一次）；false＝準備時就失敗、什麼都沒送。 */
         class Failed(val reason: String, val burned: Boolean = false) : State
     }
@@ -82,6 +85,8 @@ class QuickBurnFlow(private val repo: Repo) {
     fun prepare() {
         synchronized(lock) {
             if (_state.value is State.Preparing || _state.value is State.Burning) return
+            // 準備要讀匯入的金鑰與定義檔：正在匯入另一份就不開始，準備完之前也不能匯入
+            if (!repo.xtune.beginUse()) { _state.value = State.Failed(Strings.get(R.string.xt_err_importing)); return }
             val mine = Any()
             preparing = mine
             _state.value = State.Preparing
@@ -93,7 +98,7 @@ class QuickBurnFlow(private val repo: Repo) {
                     State.Failed(e.message ?: e::class.simpleName ?: "error")
                 }
                 synchronized(lock) { if (preparing === mine) { preparing = null; _state.value = result } }
-            }
+            }.also { it.invokeOnCompletion { repo.xtune.endUse() } }
         }
     }
 
@@ -145,13 +150,15 @@ class QuickBurnFlow(private val repo: Repo) {
         }
         // 呼叫的協程被取消也做完，結果一定發布（不會停在「燒錄中」）
         return withContext(NonCancellable) {
-            // 即時調校先收掉、等它收完（還沒送的修改先送完）才開始
-            repo.tuning.stopAndWait()
-            val r = repo.quickBurn(offer.session, offer.generation, offer.plan, offer.toC, offer.io, offer.cal, offer.stockTune) { d, t ->
-                _state.value = State.Burning(d, t)
+            // 即時調校先收掉、等它收完（還沒送的修改先送完）才開始；到燒完之前都不能再開始調校。
+            // 有修改沒確認寫進 ECU 也照燒（整份調校會換成原廠的）；沒燒完的話不知道 ECU 上是哪一份，那些表照樣要告訴使用者
+            val r = repo.tuning.whileStopped(replaced = { it.replaced }) {
+                repo.quickBurn(offer.session, offer.generation, offer.plan, offer.toC, offer.io, offer.cal, offer.stockTune) { d, t ->
+                    _state.value = State.Burning(d, t)
+                }
             }
             // [Repo.QbResult.started]＝false：一幀都沒送（連線換了、手機保活沒生效），ECU 沒動
-            _state.value = if (r.error == null) State.Done(r.differs) else State.Failed(r.error, burned = r.started)
+            _state.value = if (r.error == null) State.Done(r.differs, r.unreadable, r.notCompared) else State.Failed(r.error, burned = r.started)
             r.error
         }
     }

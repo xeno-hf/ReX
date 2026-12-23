@@ -7,11 +7,11 @@ import androidx.compose.runtime.Composable
 expect fun rememberFilePicker(onPicked: (name: String?, bytes: ByteArray) -> Unit): () -> Unit
 
 /**
- * 選一個大檔案（XTune 安裝檔，上百 MB），不讀進記憶體：複製到 [dest]（App 私有資料夾裡），完成後回呼檔名。
- * 複製失敗不回呼（顯示原因）。回傳「打開挑選器」的函式。
+ * 選一個大檔案（XTune 安裝檔，上百 MB），不讀進記憶體。選好之後馬上回呼 [onPicked]，給它一個「把選到的檔複製到指定路徑」的工作——
+ * 還沒開始複製，由呼叫端拿到 App 層跑（離開畫面不會中斷）；複製失敗丟例外（訊息給使用者看）。回傳「打開挑選器」的函式。
  */
 @Composable
-expect fun rememberFileCopyPicker(dest: kotlinx.io.files.Path, onPicked: (name: String?) -> Unit): () -> Unit
+expect fun rememberFileCopyPicker(onPicked: (copy: suspend (dest: kotlinx.io.files.Path) -> Unit) -> Unit): () -> Unit
 
 /**
  * 區網權限（Android 17 起的「附近的裝置」）。[granted] 回到 App 時會重新檢查；[request] 跳系統詢問。

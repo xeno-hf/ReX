@@ -117,6 +117,8 @@ fun ReXApp(repo: Repo, startTab: String? = null) {
                 // 儀表控制結果（MAP／AT／Pit／LC／TC／EB）轉成在地化 toast。
                 val control by repo.lastControl.collectAsState()
                 LaunchedEffect(control) { control?.let { Toasts.show(controlText(it)) } }
+                val recordingError by repo.recordingError.collectAsState()
+                LaunchedEffect(recordingError) { recordingError?.let { Toasts.show(Strings.get(if (it.started) R.string.rec_broke else R.string.rec_failed, it.reason)) } }
             }
         }
     }

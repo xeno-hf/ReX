@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -73,6 +74,19 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
         data object Opening : State
         class Reading(val done: Int, val total: Int) : State
         class Ready(val work: Work) : State
+        /**
+         * 正在收尾：從按下結束（或連線斷了、QB 要開始）的那一刻起，[Tuning.work] 就是 null——編輯器收起來，
+         * 改格、復原、全寫、還原這些入口都不再動 [work]；還沒送的修改送完、確認過才離開這個狀態。
+         */
+        class Ending(val work: Work) : State {
+            /** 收尾開始之後還是交來的修改（表號）：不送，算進沒確認的表。 */
+            internal val late = MutableStateFlow<Set<Int>>(emptySet())
+            /** 收尾開始時：還沒確認的表，與 ECU 之前就沒照收過的表（那些使用者在調校中已經看到編輯器換回 ECU 的值）。 */
+            internal val pending = work.live.states.value.filterValues { it != LiveTuning.TableState.Synced }.keys
+            internal val refusedBefore = work.live.ecuOverrides().keys
+        }
+        /** 調校結束了，但 [tables]（名稱）的修改沒有確認寫進 ECU。[reason]＝結束的原因（連線斷了）；null＝使用者按了結束。 */
+        class Unconfirmed(val tables: List<String>, val reason: String?) : State
         class Failed(val reason: String) : State
     }
 
@@ -82,12 +96,31 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
     /** 編輯器內容變了（改格、全讀、還原）：畫面重畫用。 */
     val revision = MutableStateFlow(0)
 
+    /** 可以用的調校。收尾一開始（[State.Ending]）就是 null。 */
     val work: Work? get() = (_state.value as? State.Ready)?.work
+
+    /** 現在能不能改 [w] 的表 [absId]：改 [Work.tune] **之前**問。收尾開始之後一律不行（那時 [LiveTuning.writable] 還是可以）。 */
+    fun writable(w: Work, absId: Int): Boolean = work === w && w.live.writable(absId)
+
+    /** 現在不該按復原（不知道會動到哪張表）：有表鎖著、全寫中，或已經在收尾。 */
+    fun undoLocked(w: Work): Boolean = work !== w || w.live.editLocked(null)
 
     private var job: Job? = null
     private var watch: Job? = null
     /** 目前這一次準備（[start]）的記號；停止（[stopInternal]）時清掉。 */
     @kotlin.concurrent.Volatile private var starting: Any? = null
+
+    /** [start] 的資格檢查與占位、[holds] 的增減在同一把鎖下。 */
+    private val startLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    /** 不准開始調校的理由有幾個：正在收尾（[stopInternal]）、QB 從收掉調校到燒完（[whileStopped]）。 */
+    private var holds = 0
+    /** 收尾一次一個：兩個收尾交錯的話，後面那個會收到前面那個等待期間才新開始的調校。 */
+    private val stopping = kotlinx.coroutines.sync.Mutex()
+
+    private inline fun <T> holdingStart(block: () -> T): T {
+        kotlinx.atomicfu.locks.synchronized(startLock) { holds++ }
+        try { return block() } finally { kotlinx.atomicfu.locks.synchronized(startLock) { holds-- } }
+    }
 
     private val packDir: Path get() = Path(repo.platform.filesDir, "tunepacks")
     private val backupDir: Path get() = Path(repo.platform.filesDir, "ecu-backups")
@@ -165,10 +198,14 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
     }
 
     /** 開始調校：讀型號 → 找調校包 → 比平台／版本／車種 → 整份讀回、備份 → 開即時寫入。 */
-    fun start() {
-        // 上一次的工作還沒完全退出（包含正在取消、還沒結束的）就不開新的；QB 燒錄中也不開
-        if (job?.isCompleted == false || work != null || repo.qbBurning.value) return
+    fun start() = kotlinx.atomicfu.locks.synchronized(startLock) { startLocked() }
+
+    private fun startLocked() {
+        // 上一次的工作還沒完全退出（包含正在取消、還沒結束的）、正在收尾就不開新的；QB 燒錄中（含燒錄前收掉調校的那一段）也不開
+        if (holds > 0 || job?.isCompleted == false || work != null || _state.value is State.Ending || repo.qbBurning.value) return
         val s = repo.session ?: run { _state.value = State.Failed("not connected"); return }
+        // 準備的期間要讀匯入的金鑰與定義檔：正在匯入另一份就不開始（會讀到新舊混在一起的），準備完之前也不能匯入
+        if (!repo.xtune.beginUse()) { _state.value = State.Failed(Strings.get(R.string.xt_err_importing)); return }
         // 這一次準備的記號：下面的斷線監看只取消它自己這個工作、只在它還是目前這一次時發布失敗（不去動之後新開始的那一次）
         val mine = Any()
         starting = mine
@@ -195,7 +232,7 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
                 val tune = opened.tune
                 // 調校包的清單要跟裡面的範本一致（檔名只是清單算出來的，不能當證據）
                 if (!opened.pack.mapType.equals(tune.file.mapType.trim(), ignoreCase = true) || opened.pack.tableId.trim() != tune.file.tableId.trim()) {
-                    _state.value = State.Failed(Strings.get(R.string.tune_err_pack)); return@launch
+                    _state.value = State.Failed(Strings.get(if (repo.platform.supportsUplink) R.string.tune_err_pack else R.string.tune_err_pack_phone)); return@launch
                 }
                 val id = EcuSync.identity(s)
                 // 用版型做的包：身分表是版型的值，填入 ECU 讀回之後才比（同 XB 的直接連線）
@@ -284,7 +321,13 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
             } finally {
                 dropped.cancel()
             }
-        }
+        }.also { it.invokeOnCompletion { repo.xtune.endUse() } }
+    }
+
+    /** 在畫面的執行緒跑（跟使用者的編輯不交錯）；沒有畫面執行緒的環境（JVM 測試）直接跑。 */
+    private suspend fun onUi(block: () -> Unit) {
+        val ui = runCatching { Dispatchers.Main.also { it.isDispatchNeeded(kotlin.coroutines.EmptyCoroutineContext) } }.getOrNull()
+        if (ui != null) withContext(ui) { block() } else block()
     }
 
     /**
@@ -292,9 +335,8 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
      * 沒有畫面執行緒的環境（JVM 測試）直接換。
      */
     private fun liveEditor(tune: Tune): LiveEditor {
-        val ui = runCatching { Dispatchers.Main.also { it.isDispatchNeeded(kotlin.coroutines.EmptyCoroutineContext) } }.getOrNull()
         return object : LiveEditor {
-            override suspend fun onUi(block: () -> Unit) { if (ui != null) withContext(ui) { block() } else block() }
+            override suspend fun onUi(block: () -> Unit) = this@Tuning.onUi(block)
             override fun load(absId: Int, rows: List<LongArray>): Boolean {
                 if (!tune.loadRows(absId, rows, undoable = true)) return false
                 revision.value++
@@ -309,32 +351,90 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
         }
     }
 
-    /** 結束調校：還沒送的先送完，關掉調校模式。 */
-    fun stop() { scope.launch { stopInternal(null) } }
+    /**
+     * 結束調校：還沒送的先送完，關掉調校模式。由畫面的執行緒呼叫：回來的時候編輯器已經不能改了（[State.Ending]），
+     * 之前交來的修改都算進收尾。沒確認寫進 ECU 的表會留在 [State.Unconfirmed]。
+     */
+    fun stop() { beginEnding(); scope.launch { stopInternal(null) } }
 
-    /** 同 [stop]，但等它收完才回來（QB 開始前用：還沒送的修改先送完、調校模式關了才開始燒）。 */
-    suspend fun stopAndWait() = withContext(kotlinx.coroutines.NonCancellable) { stopInternal(null) }
+    /**
+     * 結束調校、等它收完（還沒送的修改先送完、調校模式關了），再做 [block]；從開始收尾到 [block] 做完都不能開始調校（QB 用）。
+     * 只靠 [Repo.qbBurning] 擋不住：收完調校到 Repo 設旗標之間還可以開始準備。
+     *
+     * 收尾時有沒確認寫進 ECU 的表：先不顯示，等 [block] 做完——[replaced] 說 ECU 上的調校已經整份換掉了，那些修改就沒有意義了，不提；
+     * 沒換掉（一幀都沒送、或 [block] 丟例外）才照樣告訴使用者。
+     */
+    suspend fun <T> whileStopped(replaced: (T) -> Boolean = { false }, block: suspend () -> T): T = holdingStart {
+        withContext(kotlinx.coroutines.NonCancellable) { stopInternal(null) }
+        var left = _state.value as? State.Unconfirmed
+        if (left != null) _state.value = State.Idle
+        try { block().also { if (replaced(it)) left = null } } finally { left?.let { _state.value = it } }
+    }
 
-    private suspend fun stopInternal(reason: String?, only: Work? = null) {
-        if (only != null && work !== only) return
+    /**
+     * 收尾從這裡開始：[work] 變成 null，編輯入口全部關上。要在畫面的執行緒呼叫——畫面改值（檢查可寫 → 改編輯器 → 交進即時調校）是一整段，
+     * 不會夾在中間：之前的修改都已經交進去、收尾會送；之後的一律不能改。
+     */
+    private fun beginEnding() {
+        val r = _state.value as? State.Ready ?: return
+        if (_state.compareAndSet(r, State.Ending(r.work))) revision.value++
+    }
+
+    /** 收尾期間 [start] 不開新的（[holds]），所以下面等待的前後看到的都是同一次調校。 */
+    private suspend fun stopInternal(reason: String?, only: Work? = null) = holdingStart { stopping.withLock { stopLocked(reason, only) } }
+
+    private suspend fun stopLocked(reason: String?, only: Work?) {
+        if (only != null && work !== only && (_state.value as? State.Ending)?.work !== only) return
         starting = null
         watch?.cancel(); watch = null
+        onUi(::beginEnding)
         // 等準備中的工作真的退出才往下：不等的話，它可能剛過了最後一次檢查、在這之後才發布 Ready——一個調校模式已經被關掉的編輯器。
         // 等的期間 [job] 還留著（[start] 看到它還在跑就不開新的），退出之後才清掉
         job?.let { j -> j.cancelAndJoin(); if (job === j) job = null }
-        val w = work
-        if (w != null) {
-            if (reason == null) runCatching { w.live.flushAll() }
-            w.live.close()
-            w.session.disableCalibration()
-        } else repo.session?.disableCalibration()
-        _state.value = if (reason != null) State.Failed(reason) else State.Idle
+        // 剛才等的那個工作可能在退出前發布了 Ready、開了自己的監看：一起收
+        watch?.cancel(); watch = null
+        onUi(::beginEnding)
+        val ending = _state.value as? State.Ending
+        val left = if (ending == null) { repo.session?.disableCalibration(); emptyList() }
+            // 收尾期間按的儀表鈕（這時沒有 Work，會直接寫 ECU）等收完再寫，不跟最後一批寫入交錯
+            else dashGate.withLock { settle(ending, reason) }
+        _state.value = when {
+            left.isNotEmpty() -> State.Unconfirmed(left, reason)
+            reason != null -> State.Failed(reason)
+            // 上一次結束留下的提醒：這次沒有調校可以收，照舊留著
+            else -> _state.value as? State.Unconfirmed ?: State.Idle
+        }
         revision.value++
     }
 
-    /** 編輯器改了 [absId]（改值、復原、整張貼上都算）。 */
+    /** 收掉 [ending]：送完還沒送的（連線斷了就不送），關掉即時調校與調校模式。回沒確認寫進 ECU 的表（名稱）。 */
+    private suspend fun settle(ending: State.Ending, reason: String?): List<String> {
+        val w = ending.work
+        // 連線斷了：一幀都不送，只讓排著還沒處理的修改算進狀態（正在等 ECU 回覆的那一件很快就會失敗；不無限等）
+        val flushed = (if (reason == null) runCatching { w.live.flushAll() }
+            else withTimeoutOrNull(SETTLE_MS) { runCatching { w.live.flushAll(stop = { true }) } })?.getOrNull()?.keys.orEmpty()
+        w.live.close()
+        w.session.disableCalibration()
+        // 關掉之後才看：到關掉的那一刻為止的狀態都算進來。被拒、讀回不同、超出範圍、寫入失敗、還沒送的都是沒確認
+        var ids = w.live.states.value.filterValues { it != LiveTuning.TableState.Synced }.keys + ending.late.value
+        // ECU 回了收到、讀回卻不是那個值：即時調校會整張重讀、換回 ECU 的值，狀態看起來是已同步——那筆修改其實沒寫進去
+        ids = ids + w.live.ecuOverrides().keys.filter { it in flushed || it in ending.pending || it !in ending.refusedBefore }
+        if (ids.isEmpty() && w.live.hasUnsent()) ids = w.snapshot.ok.map { it.def.absId }.filter { id ->
+            val ecu = w.live.ecuRows(id); val cur = w.tune.rows(id)
+            ecu == null || cur == null || cur.size != ecu.size || cur.indices.any { !cur[it].contentEquals(ecu[it]) }
+        }.toSet()
+        val names = ids.sorted().map { "${w.tune.definition(it)?.name ?: ""} #$it".trim() }
+        if (names.isNotEmpty()) repo.log("Tuning ended with ${names.size} tables not confirmed by the ECU: ${names.joinToString()}")
+        return names
+    }
+
+    /** 編輯器改了 [absId]（改值、復原、整張貼上都算）。收尾開始之後交來的不送，但會算進沒確認的表（不會安靜地不見）。 */
     fun edited(absId: Int) {
-        work?.live?.onEdited(absId)
+        when (val st = _state.value) {
+            is State.Ready -> st.work.live.onEdited(absId)
+            is State.Ending -> st.late.update { it + absId }
+            else -> Unit
+        }
         revision.value++
     }
 
@@ -517,12 +617,19 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
         val session = press.session
         val id = rx.protocol.DashTable.index(session.node, fn).takeIf { it in 0x3000..0x3FFF }?.let { it - 0x3000 }
         // 沒在調校時直接寫：拿著閘門寫，不會跟開始調校的讀回重疊（見 [start]）；開始調校正在讀回就等到 Ready，再照調校中的路走
-        val w = dashGate.withLock {
-            val now = work?.takeIf { it.session === session }
-            if (press.work != null && now !== press.work) error(Strings.get(R.string.tune_err_dropped))
-            if (now != null && now.generation != press.generation) error("the ECU connection changed")
-            now ?: return block(press.generation, {}, if (on == true && id != null) offBeforeOn(session.node, id) else emptyList())
+        var tuning: Work? = null
+        while (tuning == null) {
+            // 正在收尾：等收完再寫，不跟最後一批寫入交錯。等到了、拿到閘門之前又開始收尾的話再等一次
+            _state.first { it !is State.Ending }
+            dashGate.withLock {
+                if (_state.value is State.Ending) return@withLock
+                val now = work?.takeIf { it.session === session }
+                if (press.work != null && now !== press.work) error(Strings.get(R.string.tune_err_dropped))
+                if (now != null && now.generation != press.generation) error("the ECU connection changed")
+                tuning = now ?: return block(press.generation, {}, if (on == true && id != null) offBeforeOn(session.node, id) else emptyList())
+            }
         }
+        val w = tuning!!
         // 調校中：衝突的功能由即時調校先關掉（下面的 turnsOn），不用再擋
         if (id == null) return block(press.generation, {}, emptyList())
         val sent = Flag()
@@ -610,5 +717,10 @@ class Tuning(private val repo: Repo, private val scope: CoroutineScope) {
         repo.log("Tuning $what: ${report.restored.size} restored, ${report.failed.size} failed" +
             if (report.failed.isEmpty()) "" else ": " + report.failed.entries.take(6).joinToString { "${it.key} ${it.value}" })
         return report
+    }
+
+    private companion object {
+        /** 連線斷了的收尾：等正在做的那一件（在等 ECU 回覆）失敗最多多久。 */
+        const val SETTLE_MS = 5_000L
     }
 }

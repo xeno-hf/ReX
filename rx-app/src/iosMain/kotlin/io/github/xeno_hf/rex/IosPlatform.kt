@@ -234,6 +234,29 @@ class IosGps : PhoneGps {
     /** 這次要求之後收到過新的定位：定位服務真的在跑。 */
     private var confirmed = false
 
+    /** 定位失敗後下一次重試要等幾秒；確認定位在跑就回到 [RETRY_FIRST_SEC]。 */
+    private var retryDelaySec = RETRY_FIRST_SEC
+    /** 已經排了一次重試（一次只排一個）。 */
+    private var retryPending = false
+
+    /** 定位失敗：隔一段時間再要求一次。還要保活或定位、那時仍沒在跑才做（主執行緒）。 */
+    private fun retryLater() {
+        if (retryPending || (!wantAlive && !wantFix) || !hasPermission()) return
+        retryPending = true
+        val wait = retryDelaySec
+        retryDelaySec = (wait * 2).coerceAtMost(RETRY_MAX_SEC)
+        val at = platform.darwin.dispatch_time(platform.darwin.DISPATCH_TIME_NOW, wait * 1_000_000_000L)
+        platform.darwin.dispatch_after(at, platform.darwin.dispatch_get_main_queue()) {
+            retryPending = false
+            if (!confirmed && (wantAlive || wantFix)) apply()
+        }
+    }
+
+    private companion object {
+        const val RETRY_FIRST_SEC = 5L
+        const val RETRY_MAX_SEC = 60L
+    }
+
     private fun foreground() = UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive
     private var permissionCallback: (() -> Unit)? = null
 
@@ -243,6 +266,7 @@ class IosGps : PhoneGps {
             val since = requestedAt
             if (!confirmed && since != null && didUpdateLocations.filterIsInstance<CLLocation>().any { it.horizontalAccuracy >= 0.0 && it.timestamp.timeIntervalSinceDate(since) > 0.0 }) {
                 confirmed = true
+                retryDelaySec = RETRY_FIRST_SEC
                 // 確認了：換回省電的距離門檻（[apply]；已確認就不會重新要求）
                 apply()
             }
@@ -258,10 +282,12 @@ class IosGps : PhoneGps {
             if (didFailWithError.code == 0L) return
             confirmed = false
             keepAliveActive = false
-            // 重新來過：下一次 [apply]（回到前景、重新連線、開關 GPS）會重新要求、不設距離門檻，等一筆新的定位。
-            // 不在這裡馬上重來：持續失敗的話會變成「失敗→重來→失敗」的緊密迴圈
+            // 重新來過：下一次 [apply] 會重新要求、不設距離門檻，等一筆新的定位。
+            // 不在這裡馬上重來（持續失敗的話會變成「失敗→重來→失敗」的緊密迴圈），隔一段時間再試，間隔逐次加倍；
+            // 回到前景、重新連線、開關 GPS 也會叫到 [apply]，不必等到那時候
             requested = false
             requestedAt = null
+            retryLater()
         }
 
         override fun locationManagerDidChangeAuthorization(manager: CLLocationManager) {
@@ -302,6 +328,7 @@ class IosGps : PhoneGps {
         if (!hasPermission() || (!wantFix && !wantAlive)) {
             lm.stopUpdatingLocation()
             requested = false; confirmed = false; requestedAt = null; keepAliveActive = false
+            retryDelaySec = RETRY_FIRST_SEC
             return
         }
         lm.desiredAccuracy = if (wantFix) kCLLocationAccuracyBest else kCLLocationAccuracyThreeKilometers

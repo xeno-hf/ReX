@@ -67,7 +67,7 @@ fun MapScreen() {
 
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         if (defs == null || defs.tables.isEmpty()) {
-            Text(stringResource(R.string.map_none), color = RxColors.muted, fontSize = 13.sp)
+            Text(stringResource(if (repo.platform.supportsUplink) R.string.map_none else R.string.map_none_phone), color = RxColors.muted, fontSize = 13.sp)
             Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = { pick() }) { Text(stringResource(R.string.map_import)) }
             importErr?.let { Text(stringResource(R.string.map_import_bad, it), color = RxColors.danger, fontSize = 12.sp) }

@@ -107,7 +107,8 @@ fun TuneScreen() {
                 LinearProgressIndicator(progress = { if (s.total > 0) s.done.toFloat() / s.total else 0f }, modifier = Modifier.fillMaxWidth())
             }
             is Tuning.State.NoPack -> {
-                Text(stringResource(R.string.tune_no_pack, s.mapType ?: "?", s.tableId ?: "?"), color = RxColors.warn, fontSize = 13.sp, lineHeight = 19.sp)
+                // 不能跟電腦同步的平台（iOS）只有匯入 XTune 安裝檔一條路
+                Text(stringResource(if (repo.platform.supportsUplink) R.string.tune_no_pack else R.string.tune_no_pack_phone, s.mapType ?: "?", s.tableId ?: "?"), color = RxColors.warn, fontSize = 13.sp, lineHeight = 19.sp)
                 val pc by repo.syncComputer.collectAsState()
                 val sync by repo.syncStatus.collectAsState()
                 // 沒有區網權限：跟設定頁的同步一樣，先顯示說明，按同步改成要權限
@@ -124,9 +125,12 @@ fun TuneScreen() {
                 }
             }
             is Tuning.State.Failed -> Text(stringResource(R.string.tune_failed, s.reason), color = RxColors.danger, fontSize = 13.sp, lineHeight = 19.sp)
+            is Tuning.State.Ending -> { Text(stringResource(R.string.tune_ending), fontSize = 13.sp); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            is Tuning.State.Unconfirmed -> Text((s.reason?.let { it + "\n" } ?: "") + stringResource(R.string.tune_unconfirmed, s.tables.size, s.tables.joinToString("、")),
+                color = RxColors.danger, fontSize = 13.sp, lineHeight = 19.sp)
             else -> Unit
         }
-        val busy = s == Tuning.State.Opening || s is Tuning.State.Reading
+        val busy = s == Tuning.State.Opening || s is Tuning.State.Reading || s is Tuning.State.Ending
         // QB 燒錄中（含燒完等登入、逐表核對的那一段）不開始調校
         val qbBurning by repo.qbBurning.collectAsState()
         Button(onClick = { repo.tuning.start() }, enabled = connected && !busy && !qbBurning) { Text(stringResource(R.string.tune_start)) }
@@ -134,7 +138,9 @@ fun TuneScreen() {
         val packs = remember(s) { repo.tuning.packs() }
         Text(if (packs.isEmpty()) stringResource(R.string.tune_packs_none) else stringResource(R.string.tune_packs, packs.joinToString("、")), color = RxColors.muted, fontSize = 12.sp)
         OutlinedButton(onClick = { viewOnly = true }) { Text(stringResource(R.string.tune_view_only)) }
-        XTuneImport(enabled = !busy)
+        // 準備調校、QB 的期間不能換定義檔（底層也擋，見 [io.github.xeno_hf.rex.XTuneDefs.startImport]）；反過來匯入中按開始會講原因
+        val qb by repo.qb.state.collectAsState()
+        XTuneImport(enabled = !busy && qb != io.github.xeno_hf.rex.QuickBurnFlow.State.Preparing && qb !is io.github.xeno_hf.rex.QuickBurnFlow.State.Burning)
         QuickBurnSection(connected && !busy)
     }
 }
@@ -176,7 +182,10 @@ private fun QuickBurnSection(connected: Boolean) {
             LinearProgressIndicator(progress = { if (x.total > 0) x.done.toFloat() / x.total else 0f }, modifier = Modifier.fillMaxWidth())
         }
         is io.github.xeno_hf.rex.QuickBurnFlow.State.Done -> Text(
-            stringResource(R.string.qb_done) + if (x.differs.isEmpty()) "" else "\n" + stringResource(R.string.qb_differs, x.differs.joinToString("、")),
+            listOfNotNull(stringResource(R.string.qb_done),
+                if (x.differs.isEmpty()) null else stringResource(R.string.qb_differs, x.differs.joinToString("、")),
+                if (x.unreadable.isEmpty()) null else stringResource(R.string.qb_unreadable, x.unreadable.joinToString("、")),
+                x.notCompared?.let { stringResource(R.string.qb_not_compared, it) }).joinToString("\n"),
             fontSize = 13.sp, lineHeight = 19.sp)
         is io.github.xeno_hf.rex.QuickBurnFlow.State.Failed -> Text(
             if (x.burned) stringResource(R.string.qb_failed, x.reason) else stringResource(R.string.qb_err, x.reason),
@@ -197,18 +206,11 @@ private fun QuickBurnSection(connected: Boolean) {
 private fun XTuneImport(enabled: Boolean) {
     val repo = LocalRepo.current
     val sum by repo.xtune.summary.collectAsState()
-    val scope = rememberCoroutineScope()
-    var importing by remember { mutableStateOf(false) }
-    var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val dest = remember { kotlinx.io.files.Path(repo.platform.cacheDir, "xtune-import.xapk") }
-    val pick = rememberFileCopyPicker(dest) { _ ->
-        importing = true; msg = null
-        scope.launch {
-            val err = repo.xtune.import(dest)
-            msg = if (err == null) Strings.get(R.string.xt_done) to false else Strings.get(R.string.xt_err, err) to true
-            importing = false
-        }
-    }
+    // 複製與匯入都在 App 層跑：離開這一頁也會做完、把複本刪掉；回來時按鈕照樣是「匯入中」，結果也還在
+    val importing by repo.xtune.importing.collectAsState()
+    val result by repo.xtune.result.collectAsState()
+    // 沒開始（已經有一份在匯入、正在準備調校或 QB）：講原因，不動正在做的那一份
+    val pick = rememberFileCopyPicker { copy -> repo.xtune.startImport(copy)?.let { Toasts.show(Strings.get(R.string.xt_err, it)) } }
     Spacer(Modifier.height(6.dp))
     Text(stringResource(R.string.xt_title), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
     Text(stringResource(R.string.xt_hint), color = RxColors.muted, fontSize = 12.sp, lineHeight = 17.sp)
@@ -220,7 +222,10 @@ private fun XTuneImport(enabled: Boolean) {
     OutlinedButton(enabled = enabled && !importing, onClick = { pick() }) {
         Text(stringResource(if (importing) R.string.xt_importing else R.string.xt_import))
     }
-    msg?.let { (t, bad) -> Text(t, color = if (bad) RxColors.danger else RxColors.muted, fontSize = 12.sp, lineHeight = 17.sp) }
+    result?.let { r ->
+        Text(r.error?.let { stringResource(R.string.xt_err, it) } ?: stringResource(R.string.xt_done),
+            color = if (r.error != null) RxColors.danger else RxColors.muted, fontSize = 12.sp, lineHeight = 17.sp)
+    }
 }
 
 /** 選取：左上到右下（含）。 */
@@ -344,7 +349,7 @@ internal fun TablesEditor(work: Tuning.Work, item: CalItems.Item?, onBack: (() -
     var stockRound by remember(work) { mutableStateOf(0) }
     if (def == null) { Text(stringResource(R.string.tune_no_tables), modifier = Modifier.padding(16.dp)); return }
     val title = work.opened.labels.shortName(def.absId, lang) ?: def.name
-    val writable = work.live.writable(def.absId)
+    val writable = tuning.writable(work, def.absId)
     val rows = tune.rows(def.absId)!!
 
     fun done(r: EditResult, what: String) {
@@ -358,7 +363,7 @@ internal fun TablesEditor(work: Tuning.Work, item: CalItems.Item?, onBack: (() -
      * 原廠還原、清除命令可能剛在通道上鎖了這張表——鎖著時改了編輯器，修改送不出去，還原又會蓋掉它）。
      */
     fun edit(what: String, op: () -> EditResult) {
-        if (!work.live.writable(def.absId)) { msg = Strings.get(R.string.tune_locked); return }
+        if (!tuning.writable(work, def.absId)) { msg = Strings.get(R.string.tune_locked); return }
         done(op(), what)
     }
     val stepKey = CalStep.key(def)
@@ -439,14 +444,14 @@ internal fun TablesEditor(work: Tuning.Work, item: CalItems.Item?, onBack: (() -
             // 復原不知道會動到哪張：有任何一張鎖著（清除命令等重讀、全寫中）就不給按；按下那一刻再確認一次（改 Tune 之前）
             // 只能用給的表時（功能專頁）：下一步復原要改的不是這幾張表，就不在這裡復原（到「全部表」去），不然功能專頁上會改到、送出頁外的表
             // 鈕不因為「下一步是別的表」而停用：按了才看得到為什麼不能在這裡復原（下面的提示）
-            Tool(stringResource(R.string.tune_undo), tune.canUndo && held.isEmpty() && !work.live.editLocked(null)) {
+            Tool(stringResource(R.string.tune_undo), tune.canUndo && held.isEmpty() && !tuning.undoLocked(work)) {
                 // 改 Tune 之前確認：有表鎖著（不知道會動到哪張）、或這一步要改的表現在不能寫（被拒、鎖著、全寫中、讀不到）就不復原——
                 // 否則畫面換回去了卻不會送（例如把 ECU 拒絕的值帶回編輯器，之後存檔會存進去）
                 val target = tune.undoTarget
                 msg = when {
                     !xb.calui.embeddedUndo(target, order, restricted) -> Strings.get(R.string.tune_undo_other)
-                    work.live.editLocked(null) -> Strings.get(R.string.tune_locked)
-                    target != null && !work.live.writable(target) -> Strings.get(R.string.tune_undo_blocked)
+                    tuning.undoLocked(work) -> Strings.get(R.string.tune_locked)
+                    target != null && !tuning.writable(work, target) -> Strings.get(R.string.tune_undo_blocked)
                     else -> tune.undo()?.let { id -> tuning.edited(id); Strings.get(R.string.tune_undone) } ?: msg
                 }
             }
@@ -517,13 +522,13 @@ internal fun TablesEditor(work: Tuning.Work, item: CalItems.Item?, onBack: (() -
             "mul" -> NumberDialog(stringResource(R.string.tune_mul_title), repo.platform.kv.getString("tuneMul", "1.05") ?: "1.05", { v ->
                 valueDialog = null
                 if (!xb.calui.sameTarget(dialogFor, def.absId, sel)) msg = Strings.get(R.string.tune_target_changed)
-                else if (!work.live.writable(def.absId)) msg = Strings.get(R.string.tune_locked)
+                else if (!tuning.writable(work, def.absId)) msg = Strings.get(R.string.tune_locked)
                 else { repo.platform.kv.putString("tuneMul", fmtNum(v)); done(tune.adjust(def.absId, sel.cells(), AdjustOp.Multiply, v), "×" + fmtNum(v)) }
             }) { valueDialog = null }
             "set" -> NumberDialog(stringResource(R.string.tune_set_title), if (sel.bottom < rows.size && sel.right < rows[0].size) cellText(def, rows[sel.r1][sel.c1]) else "", { v ->
                 valueDialog = null
                 if (!xb.calui.sameTarget(dialogFor, def.absId, sel)) msg = Strings.get(R.string.tune_target_changed)
-                else if (!work.live.writable(def.absId)) msg = Strings.get(R.string.tune_locked)
+                else if (!tuning.writable(work, def.absId)) msg = Strings.get(R.string.tune_locked)
                 else done(tune.adjust(def.absId, sel.cells(), AdjustOp.Set, v), "＝" + fmtNum(v))
             }) { valueDialog = null }
         }

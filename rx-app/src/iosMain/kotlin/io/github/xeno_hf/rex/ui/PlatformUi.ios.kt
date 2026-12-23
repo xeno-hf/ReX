@@ -42,11 +42,11 @@ actual fun rememberFilePicker(onPicked: (name: String?, bytes: ByteArray) -> Uni
     }
 }
 
-private class CopyPickerDelegate(val dest: kotlinx.io.files.Path, val onPicked: (String?) -> Unit) : NSObject(), UIDocumentPickerDelegateProtocol {
+private class CopyPickerDelegate(val onPicked: (suspend (kotlinx.io.files.Path) -> Unit) -> Unit) : NSObject(), UIDocumentPickerDelegateProtocol {
     @OptIn(ExperimentalForeignApi::class)
     override fun documentPicker(controller: UIDocumentPickerViewController, didPickDocumentsAtURLs: List<*>) {
         val url = didPickDocumentsAtURLs.firstOrNull() as? NSURL ?: return
-        io.github.xeno_hf.rex.RexIos.repo.scope.launch {
+        onPicked { dest ->
             val access = url.startAccessingSecurityScopedResource()
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -57,17 +57,15 @@ private class CopyPickerDelegate(val dest: kotlinx.io.files.Path, val onPicked: 
                     val src = url.path ?: error("Cannot read file")
                     check(fm.copyItemAtPath(src, target, null)) { "Cannot copy file" }
                 }
-                onPicked(url.lastPathComponent)
-            } catch (e: Exception) { Toasts.show(e.message ?: "Import failed") }
-            finally { if (access) url.stopAccessingSecurityScopedResource() }
+            } finally { if (access) url.stopAccessingSecurityScopedResource() }
         }
     }
 }
 
 @OptIn(ExperimentalForeignApi::class)
 @Composable
-actual fun rememberFileCopyPicker(dest: kotlinx.io.files.Path, onPicked: (name: String?) -> Unit): () -> Unit {
-    val delegate = remember(dest) { CopyPickerDelegate(dest, onPicked) }
+actual fun rememberFileCopyPicker(onPicked: (copy: suspend (dest: kotlinx.io.files.Path) -> Unit) -> Unit): () -> Unit {
+    val delegate = remember { CopyPickerDelegate(onPicked) }
     return {
         val picker = UIDocumentPickerViewController(forOpeningContentTypes = listOf(UTTypeData), asCopy = true)
         picker.delegate = delegate

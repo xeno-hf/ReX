@@ -61,7 +61,7 @@ private class RxCalHost(
     override fun has(absId: Int): Boolean =
         tune.definition(absId) != null && tune.rows(absId) != null && absId !in work.unreadable
 
-    override fun writable(absId: Int): Boolean = has(absId) && work.live.writable(absId)
+    override fun writable(absId: Int): Boolean = has(absId) && repo.tuning.writable(work, absId)
     // 回的是即時調校現在的狀態（不是畫面收集到的那一份，那份可能慢一拍）；讀一下收集的 State 只為了訂閱：
     // 狀態、鎖表單獨變化時，直接叫這兩個函式的子畫面也會重畫
     override fun status(absId: Int): LiveTuning.TableState? { states.value; return work.live.states.value[absId] }

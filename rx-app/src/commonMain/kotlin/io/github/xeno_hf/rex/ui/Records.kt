@@ -42,6 +42,8 @@ fun RecordsScreen() {
     val repo = LocalRepo.current
     val rec by repo.recording.collectAsState()
     val liveMarks by repo.liveMarks.collectAsState()
+    // 還沒收檔的（停錄之後收檔還要一下）：不能分享、打包、刪除；收完再重列一次，大小與「沒有正常結束」才對
+    val open by repo.openRecordings.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
     var list by remember { mutableStateOf<List<SessionDir>>(emptyList()) }
     var confirmDelete by remember { mutableStateOf<SessionDir?>(null) }
@@ -49,7 +51,7 @@ fun RecordsScreen() {
     var confirmPack by remember { mutableStateOf<SessionDir?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(refresh, rec) { list = withContext(Dispatchers.Default) { SessionDir.list(repo.sessionsRoot) } }
+    LaunchedEffect(refresh, rec, open) { list = withContext(Dispatchers.Default) { SessionDir.list(repo.sessionsRoot) } }
     // 開始錄製時新的一筆插在最上面；清單若停在原位，它會被擠到畫面外
     val listState = rememberLazyListState()
     LaunchedEffect(list.firstOrNull()?.dir?.name) { if (rec != null) listState.scrollToItem(0) }
@@ -67,6 +69,8 @@ fun RecordsScreen() {
             }
             Spacer(Modifier.height(10.dp))
         }
+        val failed by repo.recordingError.collectAsState()
+        failed?.let { Text(stringResource(if (it.started) R.string.rec_broke else R.string.rec_failed, it.reason), color = RxColors.danger, fontSize = 13.sp); Spacer(Modifier.height(10.dp)) }
         Text(stringResource(R.string.rec_list, list.size), fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -88,9 +92,9 @@ fun RecordsScreen() {
                             color = RxColors.muted, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { confirmShare = s }) { Text(stringResource(R.string.rec_share_all)) }
-                            TextButton(enabled = rec?.dir != s.dir, onClick = { confirmPack = s }) { Text(stringResource(R.string.rec_pack_xbl)) }
-                            TextButton(onClick = {
+                            TextButton(enabled = s.dir.name !in open, onClick = { confirmShare = s }) { Text(stringResource(R.string.rec_share_all)) }
+                            TextButton(enabled = s.dir.name !in open, onClick = { confirmPack = s }) { Text(stringResource(R.string.rec_pack_xbl)) }
+                            TextButton(enabled = s.dir.name !in open, onClick = {
                                 val f = kotlinx.io.files.Path(s.dir, "decoded.loga")
                                 if (io.github.xeno_hf.rex.Fs.exists(f)) scope.launch {
                                     val out = kotlinx.io.files.Path(repo.shareDir, "${s.dir.name}.loga")
@@ -100,7 +104,7 @@ fun RecordsScreen() {
                                     }.onFailure { Toasts.show(it.message ?: "Share failed") }
                                 }
                             }) { Text(stringResource(R.string.rec_share_loga)) }
-                            TextButton(enabled = rec?.dir != s.dir, onClick = { confirmDelete = s }) { Text(stringResource(R.string.delete), color = RxColors.danger) }
+                            TextButton(enabled = s.dir.name !in open, onClick = { confirmDelete = s }) { Text(stringResource(R.string.delete), color = RxColors.danger) }
                         }
                     }
                 }
@@ -136,7 +140,7 @@ fun RecordsScreen() {
         )
     }
     confirmPack?.let { s ->
-        // 要打包才打包（2026-11-16 使用者定）：錄製照舊是資料夾，這裡才壓成 .xbl 交給分享面板
+        // 要打包才打包：錄製照舊是資料夾，這裡才壓成 .xbl 交給分享面板
         fun pack(mode: rx.session.ShareExport.Mode) {
             confirmPack = null
             scope.launch {

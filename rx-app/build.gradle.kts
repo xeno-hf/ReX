@@ -64,6 +64,8 @@ kotlin {
         minSdk = 29
         androidResources.enable = true
         compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        // App 層（Repo、QB 流程）的本機測試：在 JVM 上跑，不需要手機
+        withHostTest { isReturnDefaultValues = true }
     }
     // iOS：整個共用層輸出成 RexKit.framework，給 rx-ios 的 Swift 進入點用
     listOf(iosArm64(), iosSimulatorArm64()).forEach {
@@ -90,6 +92,12 @@ kotlin {
             implementation("androidx.activity:activity-compose:1.13.0")
             implementation("androidx.core:core-ktx:1.19.1")
         }
+        if (!iosOnly) named("androidHostTest") {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+            }
+        }
     }
 }
 
@@ -97,4 +105,12 @@ compose.resources {
     publicResClass = false
     packageOfResClass = "io.github.xeno_hf.rex.res"
     generateResClass = always
+}
+
+// App 層的本機測試也算在 `./gradlew jvmTest` 裡（其他模組的 jvmTest 同一個指令一起跑）
+if (!iosOnly) {
+    tasks.register("jvmTest") { group = "verification"; dependsOn("testAndroidHostTest") }
+    tasks.withType<Test>().configureEach {
+        testLogging { events("passed", "failed", "skipped"); showStandardStreams = true }
+    }
 }

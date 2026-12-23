@@ -47,19 +47,17 @@ actual fun rememberFilePicker(onPicked: (name: String?, bytes: ByteArray) -> Uni
 }
 
 @Composable
-actual fun rememberFileCopyPicker(dest: kotlinx.io.files.Path, onPicked: (name: String?) -> Unit): () -> Unit {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+actual fun rememberFileCopyPicker(onPicked: (copy: suspend (dest: kotlinx.io.files.Path) -> Unit) -> Unit): () -> Unit {
+    // 複製在 App 層跑、可能比這個畫面活得久：用 Application 的 Context
+    val app = LocalContext.current.applicationContext
     val l = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri ?: return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching { withContext(Dispatchers.IO) {
+        onPicked { dest ->
+            withContext(Dispatchers.IO) {
                 val target = java.io.File(dest.toString())
                 target.parentFile?.mkdirs()
-                ctx.contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { input.copyTo(it) } } ?: error("Cannot read file")
-                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-            } }.onSuccess { onPicked(it) }
-               .onFailure { java.io.File(dest.toString()).delete(); android.widget.Toast.makeText(ctx, it.message ?: "Import failed", android.widget.Toast.LENGTH_LONG).show() }
+                app.contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { copyLimited(input, it, MAX_PICKED_FILE) } } ?: error("Cannot read file")
+            }
         }
     }
     return { l.launch(arrayOf("*/*")) }
@@ -123,5 +121,20 @@ actual fun PlatformSystemBars(p: RxPalette) {
             isAppearanceLightStatusBars = p.light
             isAppearanceLightNavigationBars = p.light
         }
+    }
+}
+
+/** 選來的檔案最大多少（跟匯入時的上限一樣）：選錯檔案時不把手機空間寫滿。 */
+private const val MAX_PICKED_FILE = 1L shl 30
+
+private fun copyLimited(input: java.io.InputStream, output: java.io.OutputStream, max: Long) {
+    val buf = ByteArray(1 shl 16)
+    var total = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) return
+        total += n
+        if (total > max) error("The file is too large")
+        output.write(buf, 0, n)
     }
 }

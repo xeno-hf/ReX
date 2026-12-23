@@ -159,7 +159,8 @@ class Repo(val platform: Platform) {
 
     fun deleteDemoLog(f: Path) { Fs.delete(f); demoLogs.value = listDemoLogs() }
 
-    val sessionsRoot: Path get() = Fs.mkdirs(platform.sessionsRoot)
+    /** 錄製存放處。建不起來（空間不足、不能寫）不在這裡丟例外：列清單時就是空的，開錄時會失敗並講原因。 */
+    val sessionsRoot: Path get() = platform.sessionsRoot.also { runCatching { Fs.mkdirs(it) } }
 
     // ---------------- 設定 ----------------
     var host: String
@@ -415,7 +416,10 @@ class Repo(val platform: Platform) {
         useBuiltin(want)
         val reg = registry.value!!
         val table = tableFor(preset, reg)
-        currentLayout = DecodedLayout(reg, table)
+        // 跟掛錄製器同一把鎖：不是它先掛上（下面看得到、停掉），就是它看到欄位換了、不掛
+        synchronized(recLock) { currentLayout = DecodedLayout(reg, table) }
+        // 上面停錄之後、換欄位之前剛好有一筆開錄掛上了：它用的是舊欄位，一樣要停
+        if (recording.value != null) stopRecording()
         history.clear(); malfSeen.value = emptyMap(); live.value = null
         log("Using built-in definitions for ${p?.label ?: want}: ${reg.channels.size} channels")
         s()?.let { synchronized(uplinkLock) { if (uplink.value != null) replaceUplinkLocked(it, t, table) } }
@@ -503,7 +507,9 @@ class Repo(val platform: Platform) {
             // Session 先把 table 換成這個物件再通知：不是目前連線的表＝舊連線遲來的通知，不理
             if (session?.table !== table) return
             val reg = registry.value ?: return
-            currentLayout = DecodedLayout(reg, table)
+            val late = synchronized(recLock) { currentLayout = DecodedLayout(reg, table); recording.value }
+            // [calWatch] 停錄之後、換表之前剛好掛上的錄製：用的是舊欄位，會少了新加的通道。停掉，串流恢復後用新欄位接著錄
+            if (late != null) { resumeRecording = true; stopRecording(session, only = late) }
             history.clear(); live.value = null
             synchronized(uplinkLock) { if (uplink.value != null) replaceUplinkLocked(session, table = table) }
         }
@@ -511,8 +517,8 @@ class Repo(val platform: Platform) {
 
     // ---------------- 功能專頁的即時變數 ----------------
     /** 這次連線為功能專頁加進頻道表的變數（只加不減；按中斷連線再連就回到使用者的頻道組）。 */
-    /** 為了換頻道表停掉的錄製：串流恢復後接著錄（新的一份）。 */
-    private var resumeRecording = false
+    /** 為了換頻道表停掉的錄製：串流恢復後接著錄（新的一份），不管現在有沒有開自動錄製。跟 [autoStartMissed] 分開。 */
+    @kotlin.concurrent.Volatile private var resumeRecording = false
 
     /**
      * 功能專頁要看 [vars]（absid）。目前頻道表沒有的、名錄裡有的就加進去，串流中換表（ECU 重寫頻道表約 1 秒）。
@@ -533,7 +539,7 @@ class Repo(val platform: Platform) {
         if (took.isNotEmpty()) log("Feature page: adding ${took.size} channels (${took.joinToString()})")
     }
 
-    var currentLayout: DecodedLayout? = null; private set
+    @kotlin.concurrent.Volatile var currentLayout: DecodedLayout? = null; private set
 
     fun recentFrames(): List<Triple<Long, Int, Frame>> = synchronized(framesLock) { recentFrames.toList() }
 
@@ -552,15 +558,21 @@ class Repo(val platform: Platform) {
 
     private fun refusedDuringQb(what: String): Boolean {
         if (!qbBurning.value) return false
-        log("QB in progress: $what ignored until it ends")
+        logRefusedDuringQb(what)
         return true
     }
 
+    private fun logRefusedDuringQb(what: String) = log("QB in progress: $what ignored until it ends")
+
     /**
      * 燒錄中有人要求斷線（斷開鈕收起來了，剩通知列的「停止」、滑掉 App）：燒完、核對完之後補做，前景服務不會一直留著。
-     * 記的是要斷的那條連線：補做的時候已經換了連線就不做（不去斷後來連上的）。
+     * 記的是要斷的那條連線：補做的時候已經換了連線就不做（不去斷後來連上的）。拿著 [recLock] 讀寫，跟 [qbBurning] 的開始與結束同一把鎖：
+     * 看到還在燒錄而登記的要求，一定會被那一次 QB 的收尾取走。
      */
-    @kotlin.concurrent.Volatile private var disconnectAfterQb: Session? = null
+    private var disconnectAfterQb: Session? = null
+
+    /** QB 期間被擋下的自動開錄，或 QB 自己停掉、原本自動錄著的錄製（拿著 [recLock] 讀寫）：QB 結束後照**那時候**的設定補開。 */
+    private var autoStartMissed = false
 
     fun connect(t: Target) {
         val reg = registry.value ?: return
@@ -568,51 +580,62 @@ class Repo(val platform: Platform) {
         val epoch = qbEpoch
         scope.launch { lifecycle.withLock {
             if (qbEpoch != epoch) return@withLock
-            disconnectInternal()
-            val preset = currentPreset()
-            val table = tableFor(preset, reg)
-            val layout = DecodedLayout(reg, table)
-            currentLayout = layout
-            history.clear(); malfSeen.value = emptyMap(); live.value = null
-            val connector: suspend () -> rx.session.Transport = when (t) {
-                is Target.Ecu -> ({ platform.connectEcu(t.host) })
-                is Target.Demo -> {
-                    val loga = withContext(Dispatchers.Default) {
-                        Loga.parse(t.log?.let(Fs::readBytes) ?: platform.builtinDemoLoga() ?: error("no demo log"))
-                    }
-                    val src = LogaValueSource(loga, reg)
-                    ({ LogReplayTransport(scope, src) })
-                }
+            try { connectLocked(t, reg) } catch (e: Exception) {
+                // 換目標換到一半失敗：舊連線已經拆了、新的沒接起來，前景服務（背景保活）也要跟著停，不能留著一個空的
+                runCatching { disconnectInternal() }
+                runCatching { platform.onSessionActive(false) }
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                log("Connect failed: ${e.message ?: e::class.simpleName}")
             }
-            // 密碼留空＝用 aRacer 出廠預設 888888
-            val pw = if (t is Target.Demo) DEFAULT_ECU_PASSWORD else storedEcuPassword()?.trim()?.toIntOrNull() ?: DEFAULT_ECU_PASSWORD
-            loginPassword = pw; ecuPasswordIsDefault.value = pw == DEFAULT_ECU_PASSWORD
-            var created: Session? = null
-            val s = Session(connector, table, pw, scope, nanoTime = platform::elapsedNanos,
-                tableFor = if (t is Target.Ecu) ({ p -> tableForPlatform({ created }, t, preset, p, created?.table ?: table) }) else null,
-                dashSwitches = if (t is Target.Ecu) ECU_SWITCH_FUNS else emptySet())
-            created = s
-            s.addListener(listener)
-            synchronized(uplinkLock) {
-                session = s
-                target.value = t
-                if (uplinkEnabled) startUplink(s, t, table)
-            }
-            loginJob = scope.launch { s.loggedIn.collect { ecuLoggedIn.value = it } }
-            switchJob = scope.launch { s.dashSwitch.collect { dashSwitch.value = it } }
-            stateJob = scope.launch {
-                s.state.collectLatest {
-                    state.value = it
-                    // 連上車（不含體驗模式）就自動開始錄；重連時沿用同一份錄製
-                    if (it == SessionState.Streaming && (autoRecord.value || resumeRecording) && t !is Target.Demo && recording.value == null) { resumeRecording = false; startRecording() }
-                }
-            }
-            idleJob = scope.launch { autoStopWhenIdle(s) }
-            log("Connect ${if (t is Target.Ecu) t.host else "demo"}; group ${preset.title}: ${table.entries.size} ch")
-            s.start()
-            if (gpsEnabled.value) gps.start()
-            platform.onSessionActive(true)
         } }
+    }
+
+    /** [connect] 的本體；拿著 [lifecycle] 呼叫。 */
+    private suspend fun connectLocked(t: Target, reg: ChannelRegistry) {
+        disconnectInternal()
+        val preset = currentPreset()
+        val table = tableFor(preset, reg)
+        val layout = DecodedLayout(reg, table)
+        currentLayout = layout
+        history.clear(); malfSeen.value = emptyMap(); live.value = null
+        val connector: suspend () -> rx.session.Transport = when (t) {
+            is Target.Ecu -> ({ platform.connectEcu(t.host) })
+            is Target.Demo -> {
+                val loga = withContext(Dispatchers.Default) {
+                    Loga.parse(t.log?.let(Fs::readBytes) ?: platform.builtinDemoLoga() ?: error("no demo log"))
+                }
+                val src = LogaValueSource(loga, reg)
+                ({ LogReplayTransport(scope, src) })
+            }
+        }
+        // 密碼留空＝用 aRacer 出廠預設 888888
+        val pw = if (t is Target.Demo) DEFAULT_ECU_PASSWORD else storedEcuPassword()?.trim()?.toIntOrNull() ?: DEFAULT_ECU_PASSWORD
+        loginPassword = pw; ecuPasswordIsDefault.value = pw == DEFAULT_ECU_PASSWORD
+        var created: Session? = null
+        val s = Session(connector, table, pw, scope, nanoTime = platform::elapsedNanos,
+            tableFor = if (t is Target.Ecu) ({ p -> tableForPlatform({ created }, t, preset, p, created?.table ?: table) }) else null,
+            dashSwitches = if (t is Target.Ecu) ECU_SWITCH_FUNS else emptySet())
+        created = s
+        s.addListener(listener)
+        synchronized(uplinkLock) {
+            session = s
+            target.value = t
+            if (uplinkEnabled) startUplink(s, t, table)
+        }
+        loginJob = scope.launch { s.loggedIn.collect { ecuLoggedIn.value = it } }
+        switchJob = scope.launch { s.dashSwitch.collect { dashSwitch.value = it } }
+        stateJob = scope.launch {
+            s.state.collectLatest {
+                state.value = it
+                // 連上車（不含體驗模式）就自動開始錄；重連時沿用同一份錄製
+                if (it == SessionState.Streaming) autoStartRecording(s)
+            }
+        }
+        idleJob = scope.launch { autoStopWhenIdle(s) }
+        log("Connect ${if (t is Target.Ecu) t.host else "demo"}; group ${preset.title}: ${table.entries.size} ch")
+        s.start()
+        if (gpsEnabled.value) gps.start()
+        platform.onSessionActive(true)
     }
 
     /** 存不進 [secrets] 的調校密碼（[rememberEcuPassword]）：這次執行期間照用它，不回頭讀存的舊值。 */
@@ -640,7 +663,8 @@ class Repo(val platform: Platform) {
 
     /** 中斷連線。QB 燒錄中不做（[qbBurning]），回 false。 */
     fun disconnect(): Boolean {
-        if (refusedDuringQb("disconnect")) { disconnectAfterQb = session; return false }
+        // 「還在燒錄嗎」與登記要求在同一把鎖裡：QB 收尾不會剛好在兩者之間清旗標、取走空的要求，把這次斷線漏掉
+        if (synchronized(recLock) { qbBurning.value.also { if (it) disconnectAfterQb = session } }) { logRefusedDuringQb("disconnect"); return false }
         val epoch = qbEpoch
         scope.launch { lifecycle.withLock { if (qbEpoch != epoch) return@withLock; disconnectInternal(); platform.onSessionActive(false) } }
         return true
@@ -795,12 +819,19 @@ class Repo(val platform: Platform) {
     private val recLock = SynchronizedObject()
     /** 目前的錄製器掛在哪一條連線上（拿著 [recLock] 讀寫）。 */
     private var recordingOn: Session? = null
+    private var recordingTap: RecordingTap? = null
 
     /**
      * QB 的結果：[error]＝null 是完成；[differs]＝燒完讀回跟原廠檔不同的表（名稱）。
      * [started]＝有送出東西（false＝開始前就停了，ECU 沒動）。
      */
-    class QbResult(val error: String?, val differs: List<String> = emptyList(), val started: Boolean = true)
+    class QbResult(val error: String?, val differs: List<String> = emptyList(), val started: Boolean = true,
+                   /** 核對時讀不到的表（名稱）：不知道跟原廠一不一樣，跟 [differs] 分開。 */
+                   val unreadable: List<String> = emptyList(),
+                   /** 燒錄完成了，但逐表核對沒做成的原因；null＝做完了或不需要做。 */
+                   val notCompared: String? = null,
+                   /** ECU 確認了整份計畫：上面的調校已經整份換掉。 */
+                   val replaced: Boolean = error == null)
 
     /**
      * QB 整顆燒錄（[QuickBurnFlow]）：[s] 要還是目前這條、連到 ECU 的線。照 [plan] 燒（[Session.quickBurn]：寫入閘門只放這份計畫的幀、
@@ -812,21 +843,34 @@ class Repo(val platform: Platform) {
         // 整段拿著連線／斷線的鎖：排在前面的連線、斷線先做完（之後下面的檢查會發現連線換了），燒錄中的要求在 [connect]／[disconnect] 擋下
         lifecycle.withLock {
             qbEpoch++
-            disconnectAfterQb = null
             // 跟掛錄製器同一把鎖（[startRecordingNow]）：這之後不會再有錄製器掛上，已經掛上的由下面的 stopRecording 收掉
-            synchronized(recLock) { qbBurning.value = true }
+            synchronized(recLock) {
+                disconnectAfterQb = null
+                autoStartMissed = recording.value != null && autoRecord.value
+                qbBurning.value = true
+            }
+            var wanted: Session? = null
+            var missed = false
             val result = try { quickBurnLocked(s, generation, plan, cCode, io, cal, stock, progress) }
             finally {
-                qbBurning.value = false
+                // 清旗標與取走燒錄中登記的要求在同一把鎖裡：之後才來的斷線、開錄都走一般的路，不會有登記了卻沒人看的
+                synchronized(recLock) {
+                    qbBurning.value = false
+                    wanted = disconnectAfterQb; disconnectAfterQb = null
+                    missed = autoStartMissed; autoStartMissed = false
+                }
                 // 燒錄中停掉的同步：連線還在就重新開
                 synchronized(uplinkLock) { replaceUplinkLocked(session) }
             }
             // 燒錄中被擋下的斷線要求：還拿著 lifecycle 鎖時補做（不會跟後面排隊的連線、斷線交錯），而且只斷當時那條連線
-            val wanted = disconnectAfterQb
-            disconnectAfterQb = null
-            if (wanted != null && wanted === session) {
+            val current = session
+            if (wanted != null && wanted === current) {
                 log("QB ended: disconnecting as requested during the flash")
                 disconnectInternal(); platform.onSessionActive(false)
+            } else if ((missed || resumeRecording) && current != null && recording.value == null) {
+                // ECU 可能在旗標清掉之前就恢復串流，之後狀態不再變、不會再觸發自動開錄：這裡補一次。還沒恢復的，恢復時狀態會變、自己會開。
+                // 要不要錄看現在的設定（[autoStartRecording]）：燒錄期間使用者可能已經把自動錄製關掉了
+                autoStartRecording(current)
             }
             result
         }
@@ -849,8 +893,9 @@ class Repo(val platform: Platform) {
         fun passwordReset() { rememberEcuPassword(null); loginPassword = DEFAULT_ECU_PASSWORD; ecuPasswordIsDefault.value = true }
         try {
             log("QB start: ${plan.size} groups")
-            val (ioH, calH) = s.quickBurn(groups, cCode, cal.size, expectGeneration = generation,
+            val done = s.quickBurn(groups, cCode, cal.size, expectGeneration = generation,
                 beforeFirstFrame = { check(platform.backgroundKeepAliveActive()) { Strings.get(R.string.qb_err_background) } }) { d, t -> acked = d; progress(d, t) }
+            val ioH = done.io; val calH = done.cal
             passwordReset()
             fun hex(v: Int) = v.toString(16)
             val v = xb.link.QuickBurn.verdict(ioH.size, ioH.checksum, calH.size, calH.checksum, io, cal)
@@ -858,17 +903,22 @@ class Repo(val platform: Platform) {
             check(v != xb.link.QuickBurn.Verdict.FAILED) {
                 "after QB the ECU reports IO ${ioH.size} B / ${hex(ioH.checksum)} and calibration ${calH.size} B (sent ${io.size} B and ${cal.size} B)"
             }
-            val differs = if (v == xb.link.QuickBurn.Verdict.OK) emptyList() else runCatching {
+            var differs = emptyList<String>(); var unreadable = emptyList<String>(); var notCompared: String? = null
+            if (v != xb.link.QuickBurn.Verdict.OK) try {
                 kotlinx.coroutines.withTimeout(60_000) { s.loggedIn.first { it } }
-                val after = xb.link.EcuSync.readAll(s, stock)
-                xb.link.EcuSync.differences(after, stock).map { "${it.def.absId} ${it.def.name}" } + after.failed.map { "${it.def.absId} ${it.def.name} (unreadable)" }
-            }.getOrElse { listOf("read-back failed: ${it.message}") }
-            log("QB done; tuning password back to the default" + if (differs.isEmpty()) "" else "; differs from stock: ${differs.joinToString()}")
-            return QbResult(null, differs)
+                // 只算燒錄那條連線上的（[Session.QbDone.generation]）：斷過線的話，後面接上的可能是另一顆 ECU。
+                // 整份讀值也要在同一條連線上讀完：讀的途中斷線重連（可能換了一顆 ECU），前後讀到的拼不成一份，不拿來比
+                val after = s.onOneConnection(Strings.get(R.string.qb_readback_changed), done.generation) { xb.link.EcuSync.readAll(s, stock) }
+                differs = xb.link.EcuSync.differences(after, stock).map { "${it.def.absId} ${it.def.name}" }
+                unreadable = after.failed.map { "${it.def.absId} ${it.def.name}" }
+            } catch (e: Exception) { notCompared = e.message ?: e::class.simpleName ?: "error" }
+            log("QB done; tuning password back to the default" + (if (differs.isEmpty()) "" else "; differs from stock: ${differs.joinToString()}") +
+                (if (unreadable.isEmpty()) "" else "; could not be read back: ${unreadable.joinToString()}") + (notCompared?.let { "; not compared with stock: $it" } ?: ""))
+            return QbResult(null, differs, unreadable = unreadable, notCompared = notCompared)
         } catch (e: Exception) {
             if (acked == plan.size) passwordReset()
             val started = e !is Session.QbNotStarted
-            return QbResult((e.message ?: e::class.simpleName ?: "error").also { log(if (started) "QB failed: $it" else "QB not started: $it") }, started = started)
+            return QbResult((e.message ?: e::class.simpleName ?: "error").also { log(if (started) "QB failed: $it" else "QB not started: $it") }, started = started, replaced = acked == plan.size)
         }
     }
 
@@ -934,10 +984,14 @@ class Repo(val platform: Platform) {
         syncStatus.value = SyncStatus.Running(0, 0)
         scope.launch {
             val (host, port) = syncHostPort()
-            val busy = recording.value?.dir?.name
-            val rides = SessionDir.list(sessionsRoot).map { it.dir.name }.filter { it != busy && !it.startsWith("DEMO") }
             val work = Path(platform.cacheDir, "sync")
             syncStatus.value = try {
+                // 先列資料夾、再看哪些還沒收檔：列的時候還開著的，不是還在這份名單裡，就是已經收完了。
+                // XB 用名稱判斷「已經有了」，傳過一份不完整的，之後就不會再補傳。
+                // 只要名稱，不讀內容：同時有錄製被刪掉（使用者刪的、開錄沒掛上丟掉的）也不受影響；打包時才讀，讀不到那一筆就算失敗
+                val listed = SessionDir.names(sessionsRoot)
+                val open = openRecordings.value
+                val rides = listed.filter { it !in open && !it.startsWith("DEMO") }
                 val out = platform.syncNow(host, port, syncMe, pc, rides, { name ->
                     runCatching {
                         val f = Path(work, "$name.xbl")
@@ -976,7 +1030,7 @@ class Repo(val platform: Platform) {
     }
 
     /** 使用者匯入的 XTune 金鑰與定義檔（手機自己做調校包、存加密調校檔、QB 解韌體用）。 */
-    val xtune = XTuneDefs(platform, ::log)
+    val xtune = XTuneDefs(platform, scope, ::log)
 
     /** QB 整顆燒錄（實驗功能）。 */
     val qb = QuickBurnFlow(this)
@@ -1027,9 +1081,20 @@ class Repo(val platform: Platform) {
 
     // ---------------- 錄製 ----------------
     /** 這次連線讀到的車子型號（車種代碼、V／C／A）；換連線就重讀。 */
-    private var vehicleInfo: Map<String, String>? = null
-    private var vehicleInfoFor: Pair<Session, Long>? = null
-    private var startingRecording = false
+    private class VehicleInfo(val session: Session, val generation: Long, val info: Map<String, String>)
+    @kotlin.concurrent.Volatile private var vehicleInfo: VehicleInfo? = null
+    /** 正在開錄（讀型號、建檔）的是哪一條連線；null＝沒有（拿著 [recLock] 讀寫）。舊連線的開錄還沒結束時，不擋新連線的。 */
+    private var startingRecording: Session? = null
+    /**
+     * 還沒收檔的錄製（資料夾名稱）：從建資料夾之前到檔案都關好、meta 寫好為止。不只是 [recording]：停錄先清掉 [recording]，收檔在那之後才做。
+     * 同步、打包、刪除都不碰這些。
+     */
+    val openRecordings = MutableStateFlow<Set<String>>(emptySet())
+    /**
+     * 這次開 App 用過的錄製名稱（拿著 [recLock] 讀寫）：沒錄成、刪掉的也不再用。同步先列名稱、之後才打包——
+     * 同一秒重來的那一筆要是用了同一個名稱，會被當成剛才列到的那一筆，錄到一半就傳出去。
+     */
+    private val usedNames = HashSet<String>()
 
     /**
      * 讀 ECU 的型號：0x1018 sub 6／8／9＝V／C／A，表 1001＝車種代碼（例 05_18_10_01）。唯讀，每次連線只讀一次，
@@ -1041,7 +1106,7 @@ class Repo(val platform: Platform) {
 
     private suspend fun readVehicle(s: Session, fresh: Boolean = false): Map<String, String> {
         // 快取綁連線代號：Session 物件會跨好幾條 TCP 連線，重連後可能是另一台 ECU
-        if (!fresh && vehicleInfoFor?.let { it.first === s && it.second == s.generation } == true) vehicleInfo?.let { return it }
+        if (!fresh) vehicleInfo?.takeIf { it.session === s && it.generation == s.generation }?.let { return it.info }
         val gen = s.generation
         val out = LinkedHashMap<String, String>()
         kotlinx.coroutines.withTimeoutOrNull(5_000) { s.loggedIn.first { it } }
@@ -1055,35 +1120,103 @@ class Repo(val platform: Platform) {
             out["Table ID"] = rx.session.XblPack.tableIdText(v)
         }
         log("ECU model: ${out["Table ID"] ?: "vehicle code not read"}, V${out[rx.session.XblPack.INFO_V] ?: "?"} C${out[rx.session.XblPack.INFO_C] ?: "?"}")
-        vehicleInfo = out; vehicleInfoFor = s to gen
+        vehicleInfo = VehicleInfo(s, gen, out)
         // 同步時跟 XB 要這個型號的油圖定義包
         val mapType = s.platform.value?.let(rx.session.XblPack::mapType)
         if (mapType != null && out["Table ID"] != null) prefs.putString("lastVehicle", "$mapType|${out[rx.session.XblPack.INFO_C] ?: ""}|${out["Table ID"]}")
         return out
     }
 
+    /** 錄製失敗的原因（畫面提示用；每次失敗一個新的物件）；之後成功開錄就清掉。[started]＝錄到一半停掉的，false＝沒開成。 */
+    class RecordingError(val reason: String, val started: Boolean = false)
+    val recordingError = MutableStateFlow<RecordingError?>(null)
+
+    /** 為什麼開錄：使用者按的、照自動錄製的設定、接續為了換頻道表停掉的那一筆（[resumeRecording]）。 */
+    private enum class RecordWhy { MANUAL, AUTO, RESUME }
+
+    /** 開錄被 QB 擋下（拿著 [recLock] 呼叫）：記著 QB 結束後補開；手動的不補。 */
+    private fun blockedByQb(why: RecordWhy) = when (why) {
+        RecordWhy.MANUAL -> Unit
+        RecordWhy.AUTO -> autoStartMissed = true
+        RecordWhy.RESUME -> resumeRecording = true
+    }
+
     /** 開始錄製。實車先讀型號（約一秒內）再開檔；體驗模式不讀。 */
-    fun startRecording() {
-        val s = session ?: return
-        // 一次只有一個「開始錄製」在進行（自動錄製與手動按鈕可能同時來）：資格檢查與占位在同一把鎖下，
-        // 不會兩個都過了檢查、各建一個（或同名的）資料夾。QB 燒錄中不錄（原始幀裡有進 bootloader 的金鑰與韌體內容）
+    fun startRecording() { session?.let { startRecording(it, RecordWhy.MANUAL) } }
+
+    /** 自動開錄：[s] 是目前這條車上的連線、正在串流、設定要自動錄（或有等著接續的錄製）才開。 */
+    private fun autoStartRecording(s: Session) {
+        if (session !== s || target.value !is Target.Ecu || s.state.value != SessionState.Streaming) return
+        if (recording.value != null) return
+        val why = if (resumeRecording) RecordWhy.RESUME else if (autoRecord.value) RecordWhy.AUTO else return
+        resumeRecording = false
+        startRecording(s, why)
+    }
+
+    private fun startRecording(s: Session, why: RecordWhy) {
+        // 一條連線一次只有一個「開始錄製」在進行（自動錄製與手動按鈕可能同時來）：資格檢查與占位在同一把鎖下。
+        // 舊連線的開錄還在讀型號時不擋新連線：它最後不會掛上（掛上時要還是目前的連線，見 [startRecordingNow]）。
+        // QB 燒錄中不錄（原始幀裡有進 bootloader 的金鑰與韌體內容）；自動開錄在這時被擋下就記著，QB 結束後補開
         val mine = synchronized(recLock) {
-            if (qbBurning.value || recording.value != null || startingRecording) false else { startingRecording = true; true }
+            when {
+                qbBurning.value -> { blockedByQb(why); false }
+                recording.value != null || startingRecording === s -> false
+                else -> { startingRecording = s; true }
+            }
         }
         if (!mine) return
         scope.launch {
             try {
-                val vehicle = if (target.value is Target.Demo) emptyMap() else readVehicle(s)
-                if (session === s) startRecordingNow(s, vehicle)
-            } finally { startingRecording = false }
+                // 開錄的途中斷線重連（可能換了一顆 ECU、換了頻道表）：剛才的型號與欄位不能拿來錄現在的資料，重來一次
+                var tries = 0
+                while (true) {
+                    val generation = s.generation
+                    val vehicle = if (target.value is Target.Demo) emptyMap() else readVehicle(s)
+                    // 讀型號的期間自動錄製可能被關掉了
+                    if (session !== s || (why == RecordWhy.AUTO && !autoRecord.value)) break
+                    if (startRecordingNow(s, generation, vehicle, why)) break
+                    if (++tries >= 5) error("the ECU connection keeps changing")
+                    kotlinx.coroutines.delay(200)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // 開錄的任何一步失敗（空間不足、資料夾不能寫…）：只是沒錄成，連線照舊
+                val reason = e.message ?: e::class.simpleName ?: "error"
+                log("Recording did not start: $reason")
+                recordingError.value = RecordingError(reason)
+            } finally { synchronized(recLock) { if (startingRecording === s) startingRecording = null } }
         }
     }
 
-    private fun startRecordingNow(s: Session, vehicle: Map<String, String>) {
-        val layout = currentLayout ?: return
-        if (recording.value != null || qbBurning.value || session !== s) return
+    /**
+     * 開檔、掛上。任何一步失敗都丟例外，丟之前撤銷登記、刪掉做到一半的資料夾。
+     * 回 false＝途中連線或頻道表換了（[generation]、[currentLayout] 跟開始時不同），什麼都沒留下，要重來；其他情形（掛上了、或不該錄）回 true。
+     */
+    private fun startRecordingNow(s: Session, generation: Long, vehicle: Map<String, String>, why: RecordWhy): Boolean {
+        val layout = currentLayout ?: return true
+        fun stale() = session === s && (s.generation != generation || currentLayout !== layout)
         val label = if (target.value is Target.Demo) "DEMO" else "ECU"
-        val dir = Recorder.newSessionDir(sessionsRoot, label)
+        var dir: Path? = null
+        var rec: Recorder? = null
+        try {
+            // 挑名稱、登記、建資料夾在同一把鎖下：兩條連線的開錄不會挑到同一個資料夾；同步看得到這個資料夾的時候，它一定已經在 [openRecordings] 裡
+            val d = synchronized(recLock) {
+                if (qbBurning.value) { blockedByQb(why); return true }
+                if (recording.value != null || session !== s) return true
+                if (stale()) return false
+                Recorder.newSessionDir(sessionsRoot, label) { it in usedNames }.also { dir = it; usedNames += it.name; openRecordings.value += it.name; Fs.mkdirs(it) }
+            }
+            rec = attachRecorder(s, d, label, layout, vehicle, why, ::stale)
+            if (rec != null) { recordingError.value = null; log("Recording -> ${d.name}") }
+            return rec != null || recording.value != null || qbBurning.value || !stale()
+        } finally { if (rec == null) dir?.let { d -> runCatching { Fs.delete(d) }; closedRecording(d) } }
+    }
+
+    /** 收好（或放棄）了：[dir] 之後可以同步、打包。 */
+    private fun closedRecording(dir: Path) = synchronized(recLock) { openRecordings.value -= dir.name }
+
+    /** 在 [dir] 開檔並掛到 [s] 上；不能掛（連線換了、QB 開始了）回 null，資料夾由呼叫端刪。 */
+    private fun attachRecorder(s: Session, dir: Path, label: String, layout: DecodedLayout, vehicle: Map<String, String>, why: RecordWhy, stale: () -> Boolean): Recorder? {
         val info = mapOf(
             "ECU SN" to (if (label == "DEMO") "REPLAY" else ""),
             "Table ID" to (vehicle["Table ID"] ?: ""), "Product ID" to "",
@@ -1097,20 +1230,22 @@ class Repo(val platform: Platform) {
         val rec = Recorder(dir, layout, info,
             extras = (if (gpsEnabled.value) gps.logColumns() else emptyList()) + powerColumns(layout),
             nanoTime = platform::elapsedNanos, clockDomain = "platform.elapsedNanos")
-        rec.onEvent(platform.elapsedNanos(), "Recording started: ${layout.table.entries.size} ch, ${layout.columns.size} columns")
+        try { rec.onEvent(platform.elapsedNanos(), "Recording started: ${layout.table.entries.size} ch, ${layout.columns.size} columns") }
+        catch (e: Exception) { runCatching { rec.abandon() }; throw e }
         // 掛上錄製器跟「QB 開始」在同一把鎖下：上面建檔的期間 QB 開始了（它的停錄那時看不到這個還沒掛上的錄製器），就不掛、把剛建的丟掉——
         // 不然燒錄的原始幀（進 bootloader 的金鑰、韌體內容）會被錄進可以分享、同步的檔案
         // 也要還是同一條連線：建檔的期間斷線了（[disconnectInternal] 在同一把鎖下把 session 清掉），就不掛到已經拆掉的連線上
         val attached = synchronized(recLock) {
-            if (qbBurning.value || recording.value != null || session !== s) false
-            else { s.addListener(rec); recordingOn = s; recording.value = rec; liveMarks.value = emptyList(); true }
+            if (qbBurning.value) blockedByQb(why)
+            if (qbBurning.value || recording.value != null || session !== s || stale()) false
+            else {
+                val tap = RecordingTap(rec)
+                s.addListener(tap); recordingTap = tap; recordingOn = s; recording.value = rec; liveMarks.value = emptyList(); true
+            }
         }
-        if (!attached) {
-            runCatching { rec.abandon() }
-            runCatching { Fs.delete(dir) }
-            return
-        }
-        log("Recording -> ${dir.name}")
+        if (attached) return rec
+        runCatching { rec.abandon() }
+        return null
     }
 
     /**
@@ -1124,36 +1259,65 @@ class Repo(val platform: Platform) {
         if (pair(1432, 1433)) add(Recorder.ExtraColumn(DerivedChannels.BMS_POWER, "ReX", "BMS_Power", 0) { w(it, 1432, 1433) })
     }
 
-    fun stopRecording() = stopRecording(session)
+    /**
+     * 掛在連線上的錄製器。寫檔失敗（例：儲存空間滿了）只停這一筆錄製：例外不能丟回連線——收資料那邊會當成斷線、重連後又再失敗，
+     * 送幀那邊會把已經送出去的寫入當成失敗。
+     */
+    private inner class RecordingTap(private val rec: Recorder) : SessionListener {
+        private val failed = kotlinx.coroutines.flow.MutableStateFlow(false)
+        private inline fun guard(write: () -> Unit) {
+            if (failed.value) return
+            try { write() } catch (e: Exception) { if (failed.compareAndSet(false, true)) scope.launch { recordingBroke(rec, e) } }
+        }
+        override fun onFrame(tNanos: Long, dir: Int, frame: Frame) = guard { rec.onFrame(tNanos, dir, frame) }
+        override fun onRound(tNanos: Long, raw: LongArray) = guard { rec.onRound(tNanos, raw) }
+        override fun onEvent(tNanos: Long, text: String) = guard { rec.onEvent(tNanos, text) }
+        override fun onTableChanged(table: rx.protocol.ChannelTable) = guard { rec.onTableChanged(table) }
+    }
 
-    private fun stopRecording(from: Session?) {
+    /** [rec] 寫檔失敗：停掉它（已經寫進去的留著）、告訴使用者；連線照舊。不自動重開（空間沒回來只會一直失敗）。 */
+    private fun recordingBroke(rec: Recorder, e: Exception) {
+        val reason = e.message ?: e::class.simpleName ?: "error"
+        log("Recording stopped by an error: $reason")
+        if (stopRecording(session, only = rec)) recordingError.value = RecordingError(reason, started = true)
+    }
+
+    fun stopRecording() { stopRecording(session) }
+
+    /** 停掉目前的錄製；[only]≠null 時只停那一筆（已經換成別的就不動）。回有沒有停。 */
+    private fun stopRecording(from: Session?, only: Recorder? = null): Boolean {
         // 從連線上拿掉錄製器、清掉參照、清掉即時標記在同一個鎖區段：出了這一段，這個錄製器就不會再收到任何幀——
         // QB 宣告開始（同一把鎖）之後看到 recording 是空的，就真的沒有錄製器掛在連線上。收檔留在鎖外做
         val rec = synchronized(recLock) {
-            recording.value?.also { r ->
-                (recordingOn ?: from)?.removeListener(r)
-                recordingOn = null
+            recording.value?.takeIf { only == null || it === only }?.also { r ->
+                recordingTap?.let { (recordingOn ?: from)?.removeListener(it) }
+                recordingOn = null; recordingTap = null
                 recording.value = null
                 liveMarks.value = emptyList()
             }
-        } ?: return
+        } ?: return false
         runCatching { rec.onEvent(platform.elapsedNanos(), "Recording stopped: ${rec.rounds} rounds") }
         try {
             rec.close()
         } catch (e: Exception) {
             // 收不完（例：儲存空間滿了）：關檔放棄沒寫出去的部分，這筆錄製的 meta 看得出沒收完
             rec.abandon()
-            log("Recording did not finalize: ${e.message ?: e::class.simpleName}")
-        }
+            val reason = e.message ?: e::class.simpleName ?: "error"
+            log("Recording did not finalize: $reason")
+            // 途中就寫不進去的由 [recordingBroke] 講；已經又開了新的一筆就不拿舊的來提示
+            if (only == null && recording.value == null) recordingError.value = RecordingError(reason, started = true)
+        } finally { closedRecording(rec.dir) }
         // recording 與即時標記已經在上面鎖裡清掉了：這裡不再清一次——收檔的期間可能已經掛上新的錄製器
         log("Recording stopped: ${rec.rounds} rounds, ${rec.frames} frames")
+        return true
     }
 
     /** 錄製中打一個標記；[label] 拿到這筆錄製裡的編號（從 1 起）。沒在錄回 null。 */
     fun mark(label: (Int) -> String): Recorder.Mark? {
         val rec = recording.value ?: return null
-        val m = rec.mark(label) ?: return null
-        liveMarks.value = rec.marks
+        val m = try { rec.mark(label) } catch (e: Exception) { scope.launch { recordingBroke(rec, e) }; null } ?: return null
+        // 打完標記的這一刻可能剛好停錄、又掛上新的錄製器：標記已經寫進它自己的檔案，畫面上的不能換成舊錄製的
+        synchronized(recLock) { if (recording.value === rec) liveMarks.value = rec.marks }
         val text = "Mark: ${label(m.n)}"
         uplink.value?.onEvent(platform.elapsedNanos(), text)
         log(text)
@@ -1205,16 +1369,22 @@ data class SessionDir(val dir: Path, val sizeBytes: Long, val rounds: Long?, val
         private val ROUNDS = Regex("\"rounds\": (\\d+)")
         private val FRAMES = Regex("\"frames\": (\\d+)")
         private const val MAX_EVENTS_FOR_MARKS = 2L shl 20
-        fun list(root: Path): List<SessionDir> = Fs.list(root).filter { Fs.isDir(it) }
+        /** 只列錄製資料夾的名稱，不讀內容。 */
+        fun names(root: Path): List<String> = Fs.list(root).filter { Fs.isDir(it) }.map { it.name }
+
+        /** 列的途中有資料夾被刪掉就跳過它；還在、只是讀不出內容的照列（沒有輪數與標記）。 */
+        fun list(root: Path): List<SessionDir> = runCatching { Fs.list(root) }.getOrDefault(emptyList()).filter { Fs.isDir(it) }
             .sortedByDescending { it.name.substringAfter('_') } // 依時間（ECU_／DEMO_ 前綴不影響），最新在上
-            .map { d ->
-                val metaFile = Path(d, "meta.json")
-                val meta = if (Fs.exists(metaFile)) Fs.readText(metaFile) else ""
-                // 事件檔通常只有幾十 KB；異常大的不為了列標記整檔讀進來
-                val events = Path(d, "events.jsonl")
-                val marks = if (Fs.size(events) in 1..MAX_EVENTS_FOR_MARKS) runCatching { Recorder.parseMarks(Fs.readText(events)) }.getOrDefault(emptyList()) else emptyList()
-                SessionDir(d, Fs.walkFiles(d).sumOf { Fs.size(it) },
-                    ROUNDS.find(meta)?.groupValues?.get(1)?.toLong(), FRAMES.find(meta)?.groupValues?.get(1)?.toLong(), marks)
-            }
+            .mapNotNull { d -> runCatching { read(d) }.getOrElse { SessionDir(d, 0, null, null) }.takeIf { Fs.isDir(d) } }
+
+        private fun read(d: Path): SessionDir {
+            val metaFile = Path(d, "meta.json")
+            val meta = if (Fs.exists(metaFile)) Fs.readText(metaFile) else ""
+            // 事件檔通常只有幾十 KB；異常大的不為了列標記整檔讀進來
+            val events = Path(d, "events.jsonl")
+            val marks = if (Fs.size(events) in 1..MAX_EVENTS_FOR_MARKS) runCatching { Recorder.parseMarks(Fs.readText(events)) }.getOrDefault(emptyList()) else emptyList()
+            return SessionDir(d, Fs.walkFiles(d).sumOf { Fs.size(it) },
+                ROUNDS.find(meta)?.groupValues?.get(1)?.toLong(), FRAMES.find(meta)?.groupValues?.get(1)?.toLong(), marks)
+        }
     }
 }

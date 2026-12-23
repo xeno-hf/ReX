@@ -167,7 +167,7 @@ class DashData(val l: Live?, private val gpsSpeed: Double? = null, private val p
     val speedUnit get() = if (speedIsGps) "km/h · GPS" else "km/h"
     /**
      * MGU_eBoost（原版 -1605）＝Running；沒在作動時能量 MGU_Energy_Percent #1398 滿 100％＝Ready；其餘 Charging。
-     * 照使用者定的規則改成只看能量；沒收到能量通道時才退回看 Ready 位元。
+     * 只看能量；沒收到能量通道時才退回看 Ready 位元。
      */
     val eBoostStatus: EbStatus?
         get() {

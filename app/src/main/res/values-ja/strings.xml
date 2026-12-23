@@ -118,6 +118,8 @@
     <string name="rec_list">記録（%d）</string>
     <string name="rec_unfinished">%.1f MB・正常に終了していません（データは保持）</string>
     <string name="rec_in_progress">記録中</string>
+    <string name="rec_failed">記録を開始できませんでした：%1$s</string>
+    <string name="rec_broke">記録を書き込めないため停止しました：%1$s。それまでの記録は残ります。</string>
     <string name="rec_share_all">すべて共有</string>
     <string name="rec_share_loga">loga を共有</string>
     <string name="rec_share_title">記録を共有</string>
@@ -220,12 +222,13 @@
     <string name="tab_monitor">モニター</string>
     <string name="tab_map">チューニング</string>
     <string name="map_none">マップ定義がまだありません。パソコンの XenoBrex と同期すると取得できます。xbrex sync mapdefs で書き出したファイルを読み込むこともできます。</string>
+    <string name="map_none_phone">マップ定義がまだありません。xbrex sync mapdefs で書き出したファイルを読み込めます。</string>
     <string name="map_import">マップ定義を読み込む</string>
     <string name="map_import_bad">マップ定義ではありません：%1$s</string>
     <string name="map_source">%1$s C%2$s · %3$d 枚（XenoBrex から）</string>
     <string name="map_connect">ECU に接続するとこのテーブルを読めます</string>
     <string name="map_read_failed">テーブルを読み込めません：%1$s</string>
-    <string name="map_login_failed">ECU がパスワードを拒否したため、テーブルを読み込めません。「接続」→「詳細設定」で ECU パスワードを確認してください。</string>
+    <string name="map_login_failed">ECU がパスワードを拒否したため、テーブルを読み込めません。接続画面で ECU パスワードを確認してください。</string>
     <string name="map_reading">ECU から読み込み中…</string>
     <string name="map_retry">もう一度</string>
     <string name="map_no_live">ライブデータなし</string>
@@ -268,9 +271,12 @@
     <string name="tune_title">リアルタイム調整</string>
     <string name="tune_intro">開始時に ECU 全体を読み込んでバックアップを保存し、ワンタップで書き戻せます。</string>
     <string name="tune_opening">ECU の型式とバージョンを確認中…</string>
+    <string name="tune_ending">未送信の変更を送って調整を終了しています…</string>
     <string name="tune_reading">ECU を読み込み中：%1$d / %2$d テーブル</string>
     <string name="tune_no_pack">この ECU（%1$s、Table ID %2$s）のチューニングパックがまだありません。パソコンで XenoBrex を開き、ここで「今すぐ同期」を押すと、最後に接続した ECU のパックが届きます。または下で XTune インストーラーを読み込めば、スマホ自身でパックを作れます。</string>
+    <string name="tune_no_pack_phone">この ECU（%1$s、Table ID %2$s）のチューニングパックがまだありません。下で XTune インストーラーを読み込めば、スマホ自身でパックを作れます。</string>
     <string name="tune_failed">調整を開始できませんでした：%1$s</string>
+    <string name="tune_unconfirmed">調整は終了しましたが、ECU への書き込みを確認できなかったテーブルが %1$d 個あり、最後の変更が ECU に入っていない可能性があります：%2$s\nもう一度調整を開始して ECU の現在の値を読み直し、これらのテーブルを確認してください。</string>
     <string name="tune_start">調整を開始</string>
     <string name="tune_connect_first">先に ECU に接続してください。</string>
     <string name="tune_packs_none">この端末にチューニングパックはありません。</string>
@@ -324,10 +330,11 @@
     <string name="tune_state_range">%1$d マスが範囲外、未送信</string>
     <string name="tune_state_failed">書き込み未確認（%1$s）、次の変更で再送</string>
     <string name="tune_ok">OK</string>
-    <string name="tune_err_login">ECU がパスワードを受け付けません。「接続」→「詳細設定」を確認してください。</string>
+    <string name="tune_err_login">ECU がパスワードを受け付けません。接続画面で ECU パスワードを確認してください。</string>
     <string name="tune_err_version">ECU は %1$s、パックは V%2$d C%3$d</string>
     <string name="tune_err_dropped">接続が切れたため調整を停止しました。再開すると ECU を読み直します。</string>
     <string name="tune_err_pack">チューニングパックの一覧と中のテンプレートが一致しません。XenoBrex から同期し直してください。</string>
+    <string name="tune_err_pack_phone">チューニングパックの一覧と中のテンプレートが一致しません。XTune インストーラーをもう一度読み込んでください。</string>
     <string name="tune_err_backup">ECU のバックアップを保存できなかったため、調整を開始しませんでした。</string>
     <string name="tune_restore_failed">%1$d 個のテーブルを戻しました。%2$d 個は確認できませんでした（停止した時点より後のテーブルは書き込んでいません。学習機能はオフのままになることがあります）：%3$s</string>
     <string name="tune_stock">純正チューン</string>
@@ -345,6 +352,9 @@
     <string name="xt_importing">読み込み中…</string>
     <string name="xt_done">XTune インストーラーを読み込みました。鍵は中の暗号化ファイルで確認済みです。</string>
     <string name="xt_err">XTune インストーラーを読み込めません：%1$s</string>
+    <string name="xt_err_in_use">現在の定義ファイルで調整または QB の準備をしています。終わってから読み込んでください。</string>
+    <string name="xt_err_already">別の読み込みがまだ終わっていません。終わるまでお待ちください。</string>
+    <string name="xt_err_importing">XTune インストーラーを読み込み中です。終わってからもう一度お試しください。</string>
     <string name="tune_err_identity">ECU がバージョン（V／C）を返しませんでした。</string>
     <string name="tune_err_no_template">読み込んだ XTune インストーラーに %1$s のチューンテンプレートがありません。新しい XTune インストーラーを読み込んでください。</string>
     <string name="tune_save">チューンファイルに保存</string>
@@ -353,7 +363,7 @@
     <string name="tune_save_no_keys">先に XTune インストーラーを読み込んでください。チューンファイルはその鍵で暗号化します。</string>
     <string name="qb_title">QB 全体書き込み（実験的）</string>
     <string name="qb_understand">理解し、リスクを受け入れます</string>
-    <string name="qb_consent">ECU を消去し、この車両の aRacer 公式ファームウェア、IO 設定、純正チューニングを書き込みます。現在のチューニングは置き換えられ、ECU 上の設定や変更はすべて失われ、チューニングパスワードも初期値の 888888 に戻ります。\n\n· 実車では未検証です。自己責任でご利用ください。\n· 失敗または中断すると、もう一度書き込むまで ECU が起動しない場合があります。\n· 完了するまでバッテリーを充電した状態で、エンジンを止め、スマホを接続したままにしてください。\n· aRacer のサーバーからダウンロードし、公式リストで確認します。XTune インストーラーの読み込みが必要です。</string>
+    <string name="qb_consent">ECU を消去し、この車両の aRacer 公式ファームウェア、IO 設定、純正チューニングを書き込みます。現在のチューニングは置き換えられ、ECU 上の設定や変更はすべて失われ、チューニングパスワードも初期値の 888888 に戻ります。\n\n· 実車では未検証です。自己責任でご利用ください。\n· 失敗または中断すると、もう一度書き込むまで ECU が起動しない場合があります。ReX が書き込みを始められるのは、ログインして ECU の識別情報を読み取れる場合だけです。ECU にログインできなくなった場合、ReX で書き込み直すことはできません。\n· 完了するまでバッテリーを充電した状態で、エンジンを止め、スマホを接続したままにしてください。\n· aRacer のサーバーからダウンロードし、公式リストで確認します。XTune インストーラーの読み込みが必要です。</string>
     <string name="qb_prepare">ダウンロードして確認</string>
     <string name="qb_preparing">aRacer 公式ファームウェアと純正チューニングをダウンロードして確認しています…</string>
     <string name="qb_offer">車種：%1$s\nファームウェア：%2$s\n純正チューニング：%3$s（C%4$s → C%5$d）\n全 %6$d ステップ、約 %7$d 分。\n完了するまでイグニッションを切ったり切断したりしないでください。実車では未検証です。自己責任でご利用ください。</string>
@@ -362,6 +372,9 @@
     <string name="qb_burning">書き込み中… %1$d / %2$d\nイグニッションをオンのまま、スマホを接続したままにし、ReX を閉じないでください。書き込み中、ReX は自分からは切断しません（「切断」ボタンは隠れます。通知の「停止」は書き込みが終わってから実行されます）。</string>
     <string name="qb_done">QB が完了し、ECU がすべてのステップを確認しました。チューニングパスワードは 888888 に戻りました。イグニッションを 10 秒以上切ってから、もう一度接続してください。</string>
     <string name="qb_differs">起動後、ECU が純正チューニングと異なるテーブル：%1$s。ECU は現在の MAP のライディングボタン設定（ローンチコントロールのレベルなど）をこれらのテーブルに適用するため、これらが異なるのは正常です。ほかのテーブルが表示された場合はライブチューニングで確認してください。</string>
+    <string name="qb_unreadable">次のテーブルは読み戻せなかったため、純正チューニングと一致しているか分かりません：%1$s。接続し直してからライブチューニングで確認してください。</string>
+    <string name="qb_not_compared">書き込みは完了しましたが、純正チューニングとのテーブルごとの照合はできませんでした：%1$s。接続し直してからライブチューニングで確認してください。</string>
+    <string name="qb_readback_changed">読み戻しの途中で接続が切れたか切り替わりました</string>
     <string name="qb_failed">QB が中断しました：%1$s\nもう一度書き込むまで ECU が起動しない場合があります。その後ログインに失敗する場合、チューニングパスワードが出荷時の 888888 に戻っている可能性があります。接続画面のパスワード欄を空にして接続し直してください。</string>
     <string name="qb_err">QB は開始していません（書き込みフレームは送っていません）：%1$s</string>
     <string name="qb_err_connect">先に ECU に接続してログインしてください</string>
@@ -382,6 +395,6 @@
     <string name="pw_failed">変更されませんでした：%s</string>
     <string name="qb_err_changed">準備したあとで接続が変わりました（切断された、または別の ECU が応答しました）。もう一度「ダウンロードして確認」してください。</string>
     <string name="qb_err_background">いまは ReX をバックグラウンドで動かし続けられません（iPhone／iPad：ReX に位置情報の使用を許可し、接続後に新しい位置情報を一度取得している必要があります（ReX を前面に表示した状態で接続してください）。Android：ReX のフォアグラウンドサービスが動作している必要があります）。画面ロックやアプリの切り替えで書き込みが途中で止まるおそれがあるため、開始していません。許可してから接続し直し、もう一度お試しください。</string>
-    <string name="pw_unknown">ECU から応答がなく、変更されたかどうか分かりません。ReX には古いパスワードが保存されたままで、この接続をいったん切って接続し直します（古いパスワードでログインします）。再接続後にログインが拒否された場合は、ECU 側で変更されている可能性があります。接続画面のパスワード欄にいま設定した新しいパスワードを入力して接続し直してください（ECU から応答がないログイン失敗は該当しません）。</string>
+    <string name="pw_unknown">有効な応答を受け取れず（ECU から応答がない、または接続が切れた・切り替わった）、変更されたかどうか分かりません。ReX には古いパスワードが保存されたままで、この接続をいったん切って接続し直します（古いパスワードでログインします）。再接続後にログインが拒否された場合は、ECU 側で変更されている可能性があります。接続画面のパスワード欄にいま設定した新しいパスワードを入力して接続し直してください（ECU から応答がないログイン失敗は該当しません）。</string>
     <string name="pw_done_unsaved">ECU のパスワードは変更されましたが、新しいパスワードをこの端末に保存できませんでした（この接続はそのまま使え、ReX を終了するまでは覚えています）。ReX を開き直したあとは、接続画面のパスワード欄に新しいパスワードを入力してください。</string>
 </resources>
